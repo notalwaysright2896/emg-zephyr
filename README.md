@@ -5,6 +5,9 @@ Port of my master's thesis firmware from Arduino Nano 33 BLE Sense / Mbed OS to
 three surface-EMG channels and an IMU at 2 kHz, extracts 72 features per window
 and runs a Random Forest classifier on-device.
 
+The original Arduino firmware, capture sketch and training pipeline live in
+[emg-imu-arduino](https://github.com/notalwaysright2896/emg-imu-arduino).
+
 The project is also a deliberate exercise in learning Zephyr in depth:
 devicetree, Kconfig, the kernel's scheduling model and Nordic's nrfx drivers.
 
