@@ -1,0 +1,9 @@
+# Zephyr / west build output
+build/
+
+# macOS
+.DS_Store
+
+# Raw debug captures
+*.log
+log*.txt

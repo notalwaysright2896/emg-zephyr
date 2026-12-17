@@ -1,0 +1,7 @@
+description: |
+  LSM9DS1 - die de acelerometro + giroscopio, por SPI.
+  Sin driver de Zephyr: la aplicacion habla registros directo.
+
+compatible: "st,lsm9ds1-ag"
+
+include: spi-device.yaml

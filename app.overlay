@@ -1,0 +1,19 @@
+&timer2 {
+    status = "okay";
+};
+
+&adc {
+    status = "okay";
+};
+
+&arduino_spi {
+    status = "okay";
+
+    imu: lsm9ds1ag@0 {
+        compatible = "st,lsm9ds1-ag";
+        reg = <0>;
+        spi-max-frequency = <4000000>;
+        spi-cpol;
+        spi-cpha;
+    };
+};
