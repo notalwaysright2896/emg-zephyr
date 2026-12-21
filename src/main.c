@@ -9,7 +9,7 @@
 #include <zephyr/drivers/clock_control/nrf_clock_control.h>
 #include <nrfx_saadc.h>
 #include "ble.h"
-#include <zephyr/drivers/spi.h>
+#include "imu.h"
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
@@ -18,98 +18,6 @@ K_SEM_DEFINE(win_ready, 0, 1);
 K_SEM_DEFINE(win_free, 1, 1);
 
 #define CAP_N 512
-
-#define IMU_SPI_OP  (SPI_WORD_SET(8) | SPI_TRANSFER_MSB | SPI_OP_MODE_MASTER)
-
-static const struct spi_dt_spec imu_spi =
-	SPI_DT_SPEC_GET(DT_NODELABEL(imu), IMU_SPI_OP, 0);
-
-static int imu_read_reg(uint8_t reg, uint8_t *val)
-{
-	uint8_t tx[2] = { reg | 0x80, 0x00 };
-	uint8_t rx[2] = { 0 };
-
-	struct spi_buf     tx_buf = { .buf = tx, .len = sizeof(tx) };
-	struct spi_buf     rx_buf = { .buf = rx, .len = sizeof(rx) };
-	struct spi_buf_set tx_set = { .buffers = &tx_buf, .count = 1 };
-	struct spi_buf_set rx_set = { .buffers = &rx_buf, .count = 1 };
-
-	int err = spi_transceive_dt(&imu_spi, &tx_set, &rx_set);
-	if (err) {
-		return err;
-	}
-
-	*val = rx[1];
-	return 0;
-}
-
-static int imu_write_reg(uint8_t reg, uint8_t val)
-{
-    uint8_t tx[2] = {reg & 0x7F, val};
-
-    struct spi_buf tx_buf = {.buf = tx, .len = sizeof(tx)};
-    struct spi_buf_set tx_set = {.buffers = &tx_buf, .count = 1};
-
-    return spi_write_dt(&imu_spi, &tx_set);
-}
-static int imu_read_burst(uint8_t reg, uint8_t *buf, size_t len)
-{
-    uint8_t cmd = reg | 0x80;
-
-    struct spi_buf tx_bufs[] = {
-        {.buf = &cmd, .len = 1},
-        {.buf = NULL, .len = len}
-    };
-
-    struct spi_buf rx_buffs[] = {
-        {.buf = NULL, .len = 1},
-        {.buf = buf, .len = len}
-    };
-
-    struct spi_buf_set tx_set = {.buffers = tx_bufs, .count = 2};
-    struct spi_buf_set rx_set = {.buffers = rx_buffs, .count = 2};
-
-    return spi_transceive_dt(&imu_spi, &tx_set, &rx_set);
-}
-
-static int16_t le16(const uint8_t *buf)
-{
-    return (int16_t)(buf[0] | (buf[1] << 8));
-}
-
-/* Mismos factores que Arduino_LSM9DS1, que genero los datos de entrenamiento.
- * OJO: para el giro ST documenta 70 mdps/LSB; la libreria usa 2000/32768. */
-#define IMU_ACC_G_PER_LSB   (4.0f / 32768.0f)
-#define IMU_GYR_DPS_PER_LSB (2000.0f / 32768.0f)
-
-struct imu_sample {
-    float ax, ay, az;   /* g   */
-    float gx, gy, gz;   /* dps */
-};
-
-/* Lee giro y acel. Si falla el SPI no toca *out: se conserva el ultimo valor. */
-static int imu_read(struct imu_sample *out)
-{
-    uint8_t g[6], a[6];
-    int err;
-
-    err = imu_read_burst(0x18, g, sizeof(g));   /* OUT_X_G  */
-    if (err) {
-        return err;
-    }
-    err = imu_read_burst(0x28, a, sizeof(a));   /* OUT_X_XL */
-    if (err) {
-        return err;
-    }
-
-    out->ax = le16(&a[0]) * IMU_ACC_G_PER_LSB;
-    out->ay = le16(&a[2]) * IMU_ACC_G_PER_LSB;
-    out->az = le16(&a[4]) * IMU_ACC_G_PER_LSB;
-    out->gx = le16(&g[0]) * IMU_GYR_DPS_PER_LSB;
-    out->gy = le16(&g[2]) * IMU_GYR_DPS_PER_LSB;
-    out->gz = le16(&g[4]) * IMU_GYR_DPS_PER_LSB;
-    return 0;
-}
 
 static volatile uint8_t last_cls;
 static volatile uint16_t last_proc_us;
@@ -304,10 +212,8 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
     uint32_t n = 0;
     int64_t t0;
 
-    /* main dejo los biquads y el ring con el estado del vector 2 */
-    dsp_reset_filters();
-    acq_reset_buffer();
-
+    /* Los biquads y el ring los deja limpios main, justo antes de
+     * arrancar el timer: aqui todavia no ha corrido la validacion. */
     LOG_INF("emg_imu_task_started");
     t0 = k_uptime_get();
 
@@ -417,7 +323,8 @@ static void telemetry_task(void *p1, void *p2, void *p3)
         d.flags = 0;
 
         int err = ble_notify_diag(&d);
-        if (err != 0) {
+        /* -ENOTCONN: nadie suscrito todavia, es el caso normal */
+        if (err != 0 && err != -ENOTCONN) {
             LOG_ERR("ble_notify_diag fallo: %d", err);
         }
 
@@ -457,7 +364,8 @@ static void classifier_task(void *p1, void *p2, void *p3)
         uint32_t cpu = (uint32_t)(s1.execution_cycles - s0.execution_cycles);
 
         last_cls = (uint8_t)cls;
-        last_proc_us = (uint16_t)cpu;
+        /* execution_cycles cuenta ciclos del reloj del kernel, no us */
+        last_proc_us = (uint16_t)MIN(k_cyc_to_us_floor32(cpu), UINT16_MAX);
 
         k_sem_give(&win_free);
 
@@ -544,55 +452,15 @@ int main(void)
     LOG_INF("main: stack libre = %u bytes", (unsigned)unused);
 
     ble_start();
-    // if (!spi_is_ready_dt(&imu_spi)) {
-	// 	LOG_ERR("bus SPI no listo");
-	// } else {
-	// 	uint8_t who = 0;
-	// 	int err = imu_read_reg(0x0F, &who);
 
-	// 	if (err) {
-	// 		LOG_ERR("lectura fallo: %d", err);
-	// 	} else {
-	// 		LOG_INF("WHO_AM_I = 0x%02X", who);
-	// 	}
-	// }
+    if (imu_init() != 0) {
+        LOG_ERR("IMU no inicializado; T1 seguira contando errores de lectura");
+    }
 
-    	if (!spi_is_ready_dt(&imu_spi)) {
-		LOG_ERR("bus SPI no listo");
-	} else {
-		uint8_t who = 0, back = 0;
-
-		imu_read_reg(0x0F, &who);
-		LOG_INF("WHO_AM_I = 0x%02X", who);
-
-		/* BDU + auto-incremento */
-		imu_write_reg(0x22, 0x44);
-		imu_read_reg(0x22, &back);
-		LOG_INF("CTRL_REG8 = 0x%02X (esperado 0x44)", back);
-
-		/* Igual que Arduino_LSM9DS1: 119 Hz, giro +-2000 dps, acel +-4 g */
-		imu_write_reg(0x10, 0x78);   /* CTRL_REG1_G  */
-		imu_read_reg(0x10, &back);
-		LOG_INF("CTRL_REG1_G = 0x%02X (esperado 0x78)", back);
-		imu_write_reg(0x20, 0x70);   /* CTRL_REG6_XL */
-		imu_read_reg(0x20, &back);
-		LOG_INF("CTRL_REG6_XL = 0x%02X (esperado 0x70)", back);
-
-		k_msleep(50);                /* que salgan unas muestras */
-
-		for (int i = 0; i < 10; i++) {
-			struct imu_sample m = {0};
-			int err = imu_read(&m);
-
-			LOG_INF("a = %.3f %.3f %.3f g   w = %.2f %.2f %.2f dps  err=%d",
-				(double)m.ax, (double)m.ay, (double)m.az,
-				(double)m.gx, (double)m.gy, (double)m.gz, err);
-
-			k_msleep(300);
-		}
-	}
-
-
+    /* La validacion dejo los biquads y el ring con el estado del ultimo
+     * vector. Se limpian aqui: T1 no corre hasta que arranque el timer. */
+    dsp_reset_filters();
+    acq_reset_buffer();
 
     if (sample_timer_init() != 0) {
         LOG_ERR("timer init fallo, abortando");

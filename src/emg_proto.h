@@ -20,7 +20,7 @@ BT_UUID_128_ENCODE(0xEAEB58A8, 0xEE79, 0x4A15, 0x8178, 0x24671C8D4795)
 
 /*
 * Diagnostics char payload:
-* Python: struct.unpack('<IIIIHBB', data) 16 bytes
+* Python: struct.unpack('<IIIHBB', data) 16 bytes
 */
 struct emg_diag {
     uint32_t seq;
