@@ -1,0 +1,241 @@
+# Bitácora técnica — port del firmware EMG + IMU a Zephyr
+
+Registro de cambios, mediciones y decisiones del port del firmware de la tesis
+(Arduino Nano 33 BLE Sense / Mbed OS) a **Zephyr sobre nRF52840 DK**
+(NCS 3.4.0, Zephyr 4.4.0).
+
+Cada entrada dice qué se cambió, por qué y qué se midió. Las entradas nuevas van
+al final, y cada commit que cambia el comportamiento del firmware agrega una.
+
+---
+
+## Estado actual
+
+| Área | Estado |
+|---|---|
+| Pipeline DSP (72 features, Random Forest) | Validado contra Python: peor diferencia relativa 0.98 % / 1.08 % / 3.44 % en 3 vectores |
+| Muestreo | 2000 muestras en 1000 ms, HFXO + TIMER2 a 1 MHz |
+| Arquitectura de threads | T1 (P5), IMU (P6), T2 (P7), telemetría (P8), captura (P9) |
+| Pérdidas / ventanas descartadas | 0 / 0, también con BLE conectado |
+| ADC | SAADC en vivo, ratiométrico; **escala sin verificar** |
+| IMU | LSM9DS1 por SPI a 4 MHz, ±4 g y ±2000 dps, thread propio a ~105 Hz |
+| BLE | Servicio GATT propio, telemetría a 1 Hz |
+
+---
+
+## Pasos 1 a 4 — Entorno y validación del pipeline
+
+Entorno, RTT, compilación y validación del DSP contra Python con vectores de
+prueba (`src/test_vectors.h`, generados por `src/validacion_modelos_fw_sw.py`).
+Al arrancar, el firmware procesa los tres vectores y registra la diferencia
+con las features de Python.
+
+## Pasos 5.1 y 5.2 — El tick del kernel no divide 500 µs
+
+`k_timer` a 500 µs entregó **2000 muestras en 1037 ms**. En nRF52 el tick lo
+genera el RTC1 a 32768 Hz (30.5176 µs). 500 µs son 16.384 ticks; Zephyr redondea
+hacia arriba, a 17 ticks (518.8 µs, 1927.5 Hz). Con 32768 = 2¹⁵ y
+2000 = 2⁴ × 5³ la división nunca es exacta: solo las frecuencias de la forma
+32768/N lo son.
+
+Aprendizajes:
+- `K_THREAD_DEFINE` crea el thread en compilación, con stack estático.
+- En Zephyr un número de prioridad menor es más urgente (al revés que en Mbed).
+- Un semáforo con límite 1 es binario: un `give` extra se descarta, no se acumula.
+
+## Paso 5.3 — TIMER de hardware y seis cambios de API
+
+Se pasó a TIMER2 con reloj de 1 MHz (500 µs = 500 cuentas), usando `nrfx` directo,
+porque la counter API no expone el evento COMPARE que hará falta para PPI.
+
+NCS 3.4 con nrfx 3.x no coincide con los ejemplos publicados:
+
+| Lo que dicen los ejemplos | Lo que hay en NCS 3.4 |
+|---|---|
+| `CONFIG_NRFX_TIMER2=y` | Solo `CONFIG_NRFX_TIMER`; la instancia se habilita en devicetree |
+| `NRFX_SUCCESS` | `int` con convención errno |
+| `nrfx_timer_2_irq_handler` | Un handler genérico, `nrfx_timer_irq_handler(instancia)` |
+| Instancia `const` | Escribible: el bloque de control vive en la struct |
+| `IRQ_CONNECT(..., handler, NULL, 0)` | La instancia va como parámetro del ISR |
+| `NRFX_TIMER_INSTANCE(2)` | `NRFX_TIMER_INSTANCE(NRF_TIMER_INST_GET(2))` |
+
+El último causó un MPU fault: el macro hace un cast directo, y `2` acabó como
+puntero a registros en la dirección 0x00000002. Se localizó por bisección, con un
+`LOG_INF` y una letra distinta después de cada llamada.
+
+## El oscilador — 986 ms no era un error de código
+
+Con TIMER2 se midieron **986 ms**: el HFCLK arranca en el oscilador RC interno
+(±1.5 %). Se pide el cristal con `clock_control_on()` al principio de `main`.
+El error salió a la luz porque `k_uptime_get()` viene del RTC, que cuelga de otro
+cristal: dos dominios de reloj independientes.
+
+| Configuración | Resultado | Causa |
+|---|---|---|
+| `k_timer` sobre RTC | 1037 ms | Cuantización del tick |
+| TIMER sobre HFINT | 986 ms | Exactitud del RC interno |
+| TIMER sobre HFXO | 1000 ms | — |
+
+Los datos de entrenamiento no pueden decir la frecuencia absoluta del Arduino,
+porque `micros()` y el `Ticker` comparten oscilador. Decisión: apuntar a
+2000 Hz exactos.
+
+## Paso 5.4 — Un solo thread perdía el 7.1 % de las muestras
+
+Con todo el pipeline en un thread se perdían 22 muestras seguidas cada 144 ms
+(clasificar cuesta ~11.3 ms). Se separó en dos:
+
+- **T1** (P5) filtra y empuja al ring buffer.
+- **T2** (P7) extrae features y clasifica.
+
+El traspaso usa dos semáforos (`win_free`, `win_ready`) y un único token. T1
+nunca se bloquea: si T2 sigue ocupado, la ventana se cuenta como descartada.
+
+| | Antes | Después |
+|---|---|---|
+| Pérdidas | 22 por ventana | 0 |
+| Intervalo de despacho | 155 ms | 144.01 ms |
+| 2000 muestras | 1077 ms | 1000 ms |
+
+`CONFIG_FPU_SHARING=y` es obligatorio con dos threads usando la FPU.
+
+## Paso 6 — ADC
+
+SAADC con nrfx en modo bloqueante, 3 canales (AIN0/1/2), ganancia 1/4 y
+referencia VDD/4: ratiométrico, con fondo de escala igual a VDD. El default del
+macro da 0.6 V de fondo de escala, así que hay que sobrescribirlo. La escala
+**no está verificada**: un divisor de dos resistencias iguales debe dar ~2048.
+
+## BLE
+
+Periférico con servicio GATT propio (`EAEB58A7-...`); la característica de
+diagnóstico (`EAEB58A8-...`) notifica 16 bytes cada segundo: `<IIIHBB`
+(`seq`, `perdidas`, `descartadas`, `proc_us`, `cls`, `flags`). Medido con
+`perdidas = 0` con BLE activo.
+
+---
+
+## 2026-12-17 — Escala del IMU, desbordamiento del giro e IMU real en T1
+
+**Escala.** Se tomó de la librería que compiló la tesis (`Arduino_LSM9DS1`
+1.1.1): `CTRL_REG1_G = 0x78` (119 Hz, ±2000 dps) y `CTRL_REG6_XL = 0x70`
+(119 Hz, ±4 g). Conversión: `cuentas × 4/32768` g y `cuentas × 2000/32768` dps.
+Para el giro **no** se usan los 70 mdps del datasheet: el modelo se entrenó con
+61.04 mdps.
+
+**Desbordamiento del giro en los datos de entrenamiento.** El sketch de captura
+envía `int16_t gyr = gx * 1000`, que se desborda por encima de ±32.767 dps.
+- En los 50 archivos, el giro máximo es 32.762 dps.
+- Solo el 67.6 % de los valores es múltiplo válido del LSB (con números al azar
+  sería el 1.8 %). Al deshacer el desbordamiento sube al 98.7 %.
+- Cerca de un tercio de los valores del giro está desbordado. El acelerómetro
+  no, porque 4 g × 1000 cabe en 16 bits.
+- Ni el Arduino final ni el port desbordan, así que el modelo ve en la placa una
+  señal distinta de la que aprendió. **Decisión pendiente.**
+
+**IMU en T1.** Se reemplazó la inyección de `TV_RAW` por lecturas reales,
+1 de cada 19 ciclos (~105 Hz, como la captura a 104 Hz), repitiendo el último
+valor entre lecturas.
+
+| Medida (1 MHz) | Resultado |
+|---|---|
+| Acelerómetro en reposo | 1.03 g (confirma ±4 g) |
+| Errores SPI / pérdidas | 0 / 0 |
+| Lectura más lenta del IMU | 336–428 µs: margen muy justo |
+
+## 2026-12-17 — SPI a 4 MHz
+
+Prueba de integridad: 8000 lecturas de registros conocidos a 1, 2, 4 y 8 MHz,
+con 0 errores en todas. `0x10` devolvió `0x78`, lo que confirma ±2000 dps. El
+tiempo casi no baja con el reloj porque domina el overhead del driver.
+
+| SPI | Lectura más lenta |
+|---|---|
+| 1 MHz | 336–428 µs |
+| 4 MHz | 214–275 µs |
+| 8 MHz | 214–275 µs |
+
+Se dejó en **4 MHz** (`app.overlay`): mismo tiempo que a 8 MHz y más margen
+eléctrico para los level shifters.
+
+## 2026-12-18 — Medición con BLE conectado (IMU todavía en T1)
+
+60 s conectado a `telemetry.py` (intervalo de 15 ms): 0 pérdidas, pero la
+lectura del IMU tuvo un pico de **519 µs**. Con los ~94 µs del resto de T1, ese
+ciclo duró ~610 µs, más que el periodo de 500 µs. No se perdió la muestra porque
+el semáforo guarda un disparo, pero la siguiente lectura del ADC salió unos
+110 µs tarde.
+
+## 2026-12-18 — GitHub
+
+Repositorio privado `notalwaysright2896/emg-zephyr`. Los nombres de los
+participantes se anonimizaron en `validacion_modelos_fw_sw.py`. El proyecto
+Arduino original está en `notalwaysright2896/emg-imu-arduino`.
+
+## 2026-12-21 — El SPI pasa a un módulo propio (`imu.c` / `imu.h`)
+
+`main` ya no sabe nada del bus: llama a `imu_init()` e `imu_read()` y recibe g y
+dps. Registros, factores de conversión, ráfagas y `le16` son privados de
+`imu.c`. `imu_init()` comprueba `WHO_AM_I` y lee de vuelta cada registro que
+escribe.
+
+Arreglos en el mismo commit:
+- `last_proc_us` enviaba ciclos del kernel (~377); ahora envía µs (~11 700).
+- La telemetría ya no registra `-ENOTCONN`, que es el caso normal sin suscriptor.
+- `dsp_reset_filters()` y `acq_reset_buffer()` se movieron de T1 a `main`,
+  justo antes de arrancar el timer. Antes se ejecutaban antes de la validación,
+  y esta dejaba sucio el estado.
+- Comentario de `emg_proto.h` corregido a `<IIIHBB`.
+
+**El "log que se cortaba" al arrancar no era el firmware.** En la captura nueva
+aparece primero un arranque cortado y luego uno completo, sin huecos. Lo más
+probable es que el búfer RTT en RAM sobreviva al reinicio y el logger lea primero
+restos de la ejecución anterior.
+
+## 2026-12-21 — El IMU se lee en su propio thread
+
+**Problema:** con BLE conectado, una lectura lenta del SPI dentro de T1 alargaba
+el ciclo más allá de 500 µs y retrasaba el ADC.
+
+**Cambio:**
+- Un `k_timer` de 9.5 ms despierta a un thread del IMU (P6), que lee por SPI y
+  guarda la última muestra. El timer solo despierta al thread, porque
+  `spi_transceive_dt()` se bloquea y no puede ir en una ISR.
+- T1 copia la última muestra con `imu_get_latest()`, sin tocar el bus.
+- Un spinlock protege la copia de los 6 `float`. T1 es más prioritario y puede
+  interrumpir al thread del IMU a mitad de la copia; sin el lock podría leer un
+  `ax` nuevo junto a un `ay` viejo. La sección protegida dura menos de 1 µs.
+- Se eliminó `IMU_DECIMATION`.
+
+**Por qué funciona:** T1 ya no espera al SPI, así que su duración no depende de
+cuánto tarde el bus. Una lectura lenta solo retrasa al thread del IMU, que tiene
+9.5 ms de margen. El retraso del IMU no se nota en la ventana: la muestra se
+repite unas 19 veces de todos modos.
+
+**Medición (60 s con BLE conectado):**
+
+| | IMU dentro de T1 | IMU en thread propio |
+|---|---|---|
+| Ciclo más lento de T1 | ~610 µs (94 + 519) | **306 µs** (1 de 60 s); resto ≤153 µs |
+| Lectura más lenta del IMU | 519 µs, dentro de T1 | 611 µs, fuera de T1 |
+| Lecturas IMU por segundo | ~105 | 105–106 |
+| Errores SPI / pérdidas / descartadas | 0 / 0 / 0 | 0 / 0 / 0 |
+
+La lectura del IMU ahora tarda más (hasta 611 µs) porque T1 la interrumpe, y eso
+es justamente lo buscado: T1 tiene prioridad sobre el SPI. El pico de 306 µs de
+T1 aparece solo con BLE conectado. Probablemente lo causa la interrupción de la
+radio, que tiene la prioridad más alta del chip, y queda dentro de los 500 µs.
+
+---
+
+## Pendientes
+
+| Qué | Nota |
+|---|---|
+| Decidir qué hacer con el desbordamiento del giro | Primero medir qué porcentaje de ventanas activas lo tiene, por gesto |
+| Verificar la escala del ADC con un divisor | Debe dar ~2048 |
+| Paso 8: prueba completa con electrodos contra el Arduino | Los datos se grabaron con red de 60 Hz; el notch está en 50 Hz |
+| Control del motor (TB6612FNG, rampa, watchdog) | Pendiente |
+| Etapa B: SAADC disparado por PPI desde TIMER2, con DMA | Después del paso 8 |
+| Peor caso de tiempos con resolución de 1 µs | Hoy la resolución es de 30.5 µs |
+| Primer reporte de 1097 ms | Cosmético: `t0` se toma antes de que arranque el timer |

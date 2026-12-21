@@ -167,3 +167,79 @@ int imu_read(struct imu_sample *out)
     out->gz = le16(&g[4]) * GYR_DPS_PER_LSB;
     return 0;
 }
+
+/* ---- Muestreo en segundo plano ----
+ *
+ * El timer solo despierta al thread: spi_transceive_dt() se bloquea
+ * esperando el fin de la transferencia y eso no se puede hacer en una ISR.
+ *
+ * Prioridad 6: por debajo de T1 (5), para que una lectura lenta del SPI
+ * nunca retrase al ADC, y por encima de T2 (7), para que la muestra no
+ * envejezca mientras T2 clasifica durante ~12 ms.
+ *
+ * T1 puede interrumpir a este thread a mitad de copiar los 6 floats; el
+ * spinlock evita que lea un ax nuevo junto con un ay viejo. La seccion
+ * protegida es una copia de 24 bytes: bloquea interrupciones < 1 us. */
+
+static struct imu_sample latest;
+static struct k_spinlock lock;
+
+static uint32_t reads;
+static uint32_t errors;
+static uint32_t max_read_cyc;
+
+K_SEM_DEFINE(imu_tick, 0, 1);
+
+static void imu_timer_cb(struct k_timer *t)
+{
+    ARG_UNUSED(t);
+    k_sem_give(&imu_tick);
+}
+K_TIMER_DEFINE(imu_timer, imu_timer_cb, NULL);
+
+static void imu_thread(void *p1, void *p2, void *p3)
+{
+    ARG_UNUSED(p1); ARG_UNUSED(p2); ARG_UNUSED(p3);
+    struct imu_sample s;
+
+    while (1) {
+        k_sem_take(&imu_tick, K_FOREVER);
+
+        uint32_t c0 = k_cycle_get_32();
+        int err = imu_read(&s);
+        uint32_t dc = k_cycle_get_32() - c0;
+
+        k_spinlock_key_t key = k_spin_lock(&lock);
+        if (err == 0) {
+            latest = s;
+            reads++;
+        } else {
+            errors++;           /* latest se queda con el ultimo valor bueno */
+        }
+        max_read_cyc = MAX(max_read_cyc, dc);
+        k_spin_unlock(&lock, key);
+    }
+}
+K_THREAD_DEFINE(imu_tid, 2048, imu_thread, NULL, NULL, NULL, 6, 0, 0);
+
+void imu_start(void)
+{
+    k_timer_start(&imu_timer, K_USEC(IMU_PERIOD_US), K_USEC(IMU_PERIOD_US));
+}
+
+void imu_get_latest(struct imu_sample *out)
+{
+    k_spinlock_key_t key = k_spin_lock(&lock);
+    *out = latest;
+    k_spin_unlock(&lock, key);
+}
+
+void imu_get_stats(struct imu_stats *out)
+{
+    k_spinlock_key_t key = k_spin_lock(&lock);
+    out->reads = reads;
+    out->errors = errors;
+    out->max_read_us = k_cyc_to_us_ceil32(max_read_cyc);
+    max_read_cyc = 0;
+    k_spin_unlock(&lock, key);
+}

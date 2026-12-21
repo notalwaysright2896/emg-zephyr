@@ -204,10 +204,9 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
     uint32_t taken = 0;          /* despertares del thread */
     uint32_t since_dispatch = 0; /* muestras desde el ultimo despacho */
     uint32_t filled = 0;         /* muestras acumuladas en el ring */
-    struct imu_sample imu_last = {0}; /* se repite entre lecturas */
-    uint32_t imu_div = 0;        /* 0..IMU_DECIMATION-1 */
-    uint32_t imu_errs = 0;       /* lecturas SPI fallidas */
-    uint32_t imu_max_cyc = 0;    /* peor lectura del ultimo segundo */
+    struct imu_sample imu_last;  /* copia de la ultima muestra del thread del IMU */
+    uint32_t t1_max_cyc = 0;     /* peor camino rapido del ultimo segundo */
+    uint32_t imu_reads_prev = 0;
 
     uint32_t n = 0;
     int64_t t0;
@@ -222,6 +221,7 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
         taken++;
 
         /* ---- camino rapido: tiene que caber en 500 us ---- */
+        uint32_t c_fast = k_cycle_get_32();
         SampleFrame fr;
 
         // Sample the three EMG channels from the ADC and store the raw values in adc_raw
@@ -244,23 +244,16 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
         fr.emg2 = emg_filter(1, (float)(adc_raw[1]));
         fr.emg3 = emg_filter(2, (float)(adc_raw[2]));
 
-        if (imu_div == 0) {
-            uint32_t c0 = k_cycle_get_32();
-
-            if (imu_read(&imu_last) != 0) {
-                imu_errs++;
-            }
-            c0 = k_cycle_get_32() - c0;
-            imu_max_cyc = MAX(imu_max_cyc, c0);
-        }
-        if (++imu_div >= IMU_DECIMATION) {
-            imu_div = 0;
-        }
+        /* El IMU se lee en su propio thread; aqui solo se copia la ultima
+         * muestra (< 1 us). Entre lecturas se repite el mismo valor, como en
+         * la captura de entrenamiento. */
+        imu_get_latest(&imu_last);
 
         fr.ax = imu_last.ax;  fr.ay = imu_last.ay;  fr.az = imu_last.az;
         fr.gx = imu_last.gx;  fr.gy = imu_last.gy;  fr.gz = imu_last.gz;
 
         push_emg_imu_data_into_buffer(&fr);
+        t1_max_cyc = MAX(t1_max_cyc, k_cycle_get_32() - c_fast);
         /* -------------------------------------------------- */
 
         if (filled < WINDOW_SIZE) {
@@ -275,12 +268,18 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
                     now - t0,
                     (unsigned)(perdidas),
                     (unsigned)discarded_windows);
-            LOG_INF("imu a=%.3f %.3f %.3f g  w=%.2f %.2f %.2f dps  errs=%u max=%u us",
+            struct imu_stats st;
+
+            imu_get_stats(&st);
+            LOG_INF("imu a=%.3f %.3f %.3f g  w=%.2f %.2f %.2f dps  lecturas/s=%u errs=%u "
+                    "lectura max=%u us | T1 max=%u us",
                     (double)imu_last.ax, (double)imu_last.ay, (double)imu_last.az,
                     (double)imu_last.gx, (double)imu_last.gy, (double)imu_last.gz,
-                    (unsigned)imu_errs,
-                    (unsigned)k_cyc_to_us_ceil32(imu_max_cyc));
-            imu_max_cyc = 0;
+                    (unsigned)(st.reads - imu_reads_prev), (unsigned)st.errors,
+                    (unsigned)st.max_read_us,
+                    (unsigned)k_cyc_to_us_ceil32(t1_max_cyc));
+            imu_reads_prev = st.reads;
+            t1_max_cyc = 0;
             n = 0;
             t0 = now;
         }
@@ -453,8 +452,10 @@ int main(void)
 
     ble_start();
 
-    if (imu_init() != 0) {
-        LOG_ERR("IMU no inicializado; T1 seguira contando errores de lectura");
+    if (imu_init() == 0) {
+        imu_start();
+    } else {
+        LOG_ERR("IMU no inicializado; T1 usara ceros en los canales del IMU");
     }
 
     /* La validacion dejo los biquads y el ring con el estado del ultimo

@@ -7,7 +7,6 @@
 #define STEP            288
 #define N_FEATURES_EMG    6
 #define N_FEATURES_IMU   54
-#define IMU_DECIMATION   19   /* 2000/19 = 105 Hz, como la captura (104 Hz) */
 
 typedef struct {
     float emg1;
