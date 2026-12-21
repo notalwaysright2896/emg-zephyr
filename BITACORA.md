@@ -388,6 +388,48 @@ Distribución de `lectura max` por segundo (número de segundos con ese valor):
 - El thread del IMU (prioridad 6) no puede desalojar a T1. Estos picos no vienen del IMU.
 - Hipótesis: los threads cooperativos de BLE. Falta confirmar qué thread desaloja a T1.
 
+## 2026-12-21 — Confirmado: los threads cooperativos de BLE desalojan a T1
+
+Método (temporal, ya revertido):
+- `CONFIG_TRACING=y` + `CONFIG_TRACING_USER=y`.
+- El hook `sys_trace_thread_switched_in_user()` corre en PendSV, después de que `_current` ya apunta al thread nuevo. Mientras T1 está en su camino rápido, registra qué thread entra y su marca DWT.
+- `sys_trace_isr_enter/exit_user()` acumulan el tiempo en ISRs envueltas. Las ISR de latencia cero de MPSL no pasan por esos hooks.
+- Si T1 pasa de 200 µs, imprime la secuencia.
+
+Resultado (BLE conectado 60 s): 13 eventos.
+- 10 de ellos, uno cada ~30 ms, entre la conexión (12.19 s) y "notificaciones activadas" (12.74 s). Es el arranque de la conexión: MTU, descubrimiento GATT, CCCD.
+- Los demás fueron 3 eventos sueltos de 400–650 µs.
+
+Evento típico:
+
+```
+T1 769 us | 14 cambios de thread | 5 ISR envueltas = 188 us
+  + 126 us entra MPSL Work       prio -10  tuvo la CPU   65 us
+  + 192 us entra MPSL Work       prio -10  tuvo la CPU  121 us
+  + 313 us entra MPSL Work       prio -10  tuvo la CPU   26 us
+  + 340 us entra BT RX WQ        prio  -8  tuvo la CPU   28 us
+  + 368 us entra sysworkq        prio  -1  tuvo la CPU   28 us
+  + 396 us entra bt_tx_processor prio  -1  tuvo la CPU   23 us
+  + 420 us entra sysworkq        prio  -1  tuvo la CPU   24 us
+  + 445 us entra BT RX WQ        prio  -8  tuvo la CPU   97 us
+  + 543 us entra sysworkq        prio  -1  tuvo la CPU   25 us
+  + 568 us entra bt_tx_processor prio  -1  tuvo la CPU   73 us
+  + 641 us entra sysworkq        prio  -1  tuvo la CPU   30 us
+  ...
+```
+
+(El último renglón de cada lista sale inflado: el buffer guarda 12 cambios y ese tramo se cierra al momento de imprimir.)
+
+Conclusión:
+- T1 se queda sin CPU ~500 µs por la cadena MPSL Work (−10) → BT RX WQ (−8) → sysworkq / bt_tx_processor (−1). Todos son cooperativos y todos están por encima de T1 (5).
+- El thread del IMU nunca aparece.
+
+En esta corrida hubo **perdidas=11**, justo en esa ráfaga. Probablemente las causó la propia instrumentación:
+- `emg_sem` tiene límite 1, así que solo se pierde una muestra si T1 está ocupado más de ~1000 µs.
+- El evento sin instrumentar llega a ~780 µs, y los ~13 `LOG_WRN` desde T1 por evento lo empujan por encima.
+- Las 4 capturas sin instrumentar (con la misma conexión) dieron perdidas=0.
+- Aun así, el margen durante el arranque de la conexión es poco.
+
 ## Pendientes
 
 | Qué | Nota |
@@ -399,4 +441,4 @@ Distribución de `lectura max` por segundo (número de segundos con ese valor):
 | Etapa B: SAADC disparado por PPI desde TIMER2, con DMA | Después del paso 8 |
 | Peor caso de tiempos con resolución de 1 µs | Hoy la resolución es de 30.5 µs |
 | Primer reporte de 1097 ms | Cosmético: `t0` se toma antes de que arranque el timer |
-| Picos de T1 (336–611 µs) solo con BLE activo | Confirmar qué thread cooperativo de BLE desaloja a T1; opciones: T1 cooperativo o Etapa B (SAADC por PPI) |
+| Picos de T1 con BLE (confirmado: MPSL Work, BT RX WQ, sysworkq, bt_tx_processor) | Opciones: T1 cooperativo o Etapa B (SAADC por PPI) |
