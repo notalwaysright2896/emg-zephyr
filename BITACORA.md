@@ -471,6 +471,43 @@ imu a=0.593 0.719 -0.236 g  w=2.93 0.49 0.73 dps  lecturas/s=105 errs=0 lectura 
 - Hallazgo aparte: **el advertising no se reinicia después de una desconexión.** `ble_start()` lo arranca una sola vez, y en esta versión de Zephyr un advertising conectable no se reanuda solo. Hoy hay que resetear la placa para reconectar.
 - En todas las capturas aparece `bt_l2cap: Ignoring data for unknown channel ID 0x003a`, también antes de este cambio. Es algo que manda el cliente de macOS; no se investigó.
 
+## 2026-12-21 — Criterio de diseño: ¿es normal un thread cooperativo para que no lo interrumpan?
+
+Pregunta: "en un buen diseño la telemetría va abajo, ¿no choca con que la radio tenga de las prioridades más altas?"
+
+### Telemetría y stack de radio son cosas distintas
+- `telemetry_task` sigue en prioridad 8, de las más bajas.
+- La parte de la radio con tiempo crítico no corre en threads. Corre en ISRs de MPSL de latencia cero, a la prioridad de interrupción más alta. Ningún thread puede bloquearlas.
+- MPSL Work, BT RX WQ, sysworkq y bt_tx_processor son trabajo del **host** (procesar lo recibido, preparar lo que sale, GATT). Sus plazos son relajados:
+  - intervalo de conexión de 15 ms;
+  - el enlace solo se cae con 360 ms sin comunicación (supervision timeout);
+  - el controlador guarda paquetes en buffers mientras tanto.
+- Zephyr los hace cooperativos por diseño interno del stack (necesita menos locks si no se desalojan entre sí), no por urgencia. Efecto secundario: quedan por encima de todo thread preemptible de la aplicación.
+
+### La regla: rate monotonic
+A menor periodo (plazo más corto), mayor prioridad:
+
+| Tarea | Periodo / plazo | Prioridad que le toca |
+|---|---|---|
+| T1 (muestreo EMG) | 500 µs | La más alta |
+| Thread del IMU | 9.5 ms | Media |
+| Host BLE | ~15 ms, tolera cientos de ms | Media-baja |
+| T2 (clasificador) | ventanas, decenas de ms | Baja |
+| Telemetría | 1 s | La más baja |
+
+Lo anómalo era el diseño anterior: la tarea de 500 µs estaba por debajo de tareas con plazos 30 veces más largos.
+
+### ¿Thread cooperativo?
+- Es la única forma de quedar por encima de los cooperativos del stack sin modificar Zephyr.
+- El riesgo es que un cooperativo que no suelta la CPU mata de hambre a todo lo de abajo, BLE incluido. Aquí es seguro porque:
+  - T1 trabaja ~100 µs y se bloquea en cada muestra (~20 % de CPU);
+  - T1 nunca espera algo que le dé un thread de menor prioridad.
+- **Regla para el futuro:** nada largo ni bloqueante dentro de T1 mientras sea cooperativo.
+- El diseño "de libro" para el muestreo es no depender de ningún thread para el instante de muestreo:
+  - hardware: TIMER → PPI → SAADC → DMA (Etapa B);
+  - con buffers de N muestras, procesar unos ms tarde no importa y T1 podría volver a ser un thread normal.
+- Es el mismo principio que usa Nordic con la radio: lo crítico en hardware e ISRs, el resto en threads.
+
 ## Pendientes
 
 | Qué | Nota |
