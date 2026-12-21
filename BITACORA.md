@@ -378,8 +378,15 @@ Distribución de `lectura max` por segundo (número de segundos con ese valor):
 | Después, sin BLE | 92 ×33, 123 ×30, 153 ×1. Sin picos |
 
 - Los picos solo aparecen con BLE activo, y su tamaño y cantidad varían entre corridas.
-- T1 (prioridad 5) solo puede ser interrumpido por ISRs, no por el thread del IMU (prioridad 6). Por eso no se atribuyen a este cambio.
-- Ninguno causó pérdidas: el periodo es de 500 µs y la muestra la toma el TIMER2, no el thread. Pendiente: medirlos con DWT para ver qué ISR los causa.
+- **Corrección (misma fecha):** primero se escribió que "a T1 solo lo interrumpen ISRs" y que "la muestra la toma el TIMER2". Las dos cosas son falsas:
+  - T1 es un thread *preemptible* (prioridad 5). En Zephyr, cualquier thread *cooperativo* (prioridad negativa) está por encima de todos los preemptibles. Si una ISR lo despierta, desaloja a T1, y T1 no vuelve hasta que ese thread cede la CPU. Los de BLE en este build:
+    - MPSL work queue `K_PRIO_COOP(6)` (−10)
+    - HCI driver RX `K_PRIO_COOP(6)` (−10)
+    - BT RX `K_PRIO_COOP(8)` (−8)
+    - system workqueue −1
+  - El SAADC se dispara por software dentro de T1 (`nrfx_saadc_mode_trigger`), no por hardware. Un retraso de T1 desplaza el instante de muestreo (jitter). Solo habría pérdida si el retraso pasara de 500 µs.
+- El thread del IMU (prioridad 6) no puede desalojar a T1. Estos picos no vienen del IMU.
+- Hipótesis: los threads cooperativos de BLE. Falta confirmar qué thread desaloja a T1.
 
 ## Pendientes
 
@@ -392,4 +399,4 @@ Distribución de `lectura max` por segundo (número de segundos con ese valor):
 | Etapa B: SAADC disparado por PPI desde TIMER2, con DMA | Después del paso 8 |
 | Peor caso de tiempos con resolución de 1 µs | Hoy la resolución es de 30.5 µs |
 | Primer reporte de 1097 ms | Cosmético: `t0` se toma antes de que arranque el timer |
-| Picos de T1 (336–611 µs) solo con BLE activo | Medir con DWT qué ISR los causa; hoy no causan pérdidas |
+| Picos de T1 (336–611 µs) solo con BLE activo | Confirmar qué thread cooperativo de BLE desaloja a T1; opciones: T1 cooperativo o Etapa B (SAADC por PPI) |
