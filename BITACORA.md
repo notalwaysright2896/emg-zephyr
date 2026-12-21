@@ -430,6 +430,47 @@ En esta corrida hubo **perdidas=11**, justo en esa ráfaga. Probablemente las ca
 - Las 4 capturas sin instrumentar (con la misma conexión) dieron perdidas=0.
 - Aun así, el margen durante el arranque de la conexión es poco.
 
+## 2026-12-21 — Opción A: T1 cooperativo por encima de BLE
+
+### Cambios
+1. **T1 pasa de prioridad 5 (preemptible) a `K_PRIO_COOP(5)` = −11** (cooperativo).
+   - `K_PRIO_COOP(x) = -(CONFIG_NUM_COOP_PRIORITIES - x)` y NUM_COOP = 16.
+   - Primero se propuso `K_PRIO_COOP(11)`, pero eso es −5, **debajo** de MPSL (−10) y BT RX (−8). Lo correcto es `K_PRIO_COOP(5)`.
+   - Un thread cooperativo no lo desaloja ningún otro thread, ni siquiera uno de mayor prioridad. Solo las ISRs lo interrumpen. T1 cede la CPU al bloquearse en `k_sem_take(&emg_sem)` después de cada muestra.
+2. **Diagnóstico nuevo: "muestreo tarde max"**.
+   - TIMER2 cuenta a 1 MHz y se pone en 0 en cada tick (`SHORT COMPARE0_CLEAR`).
+   - Justo antes de `adc_sample()`, T1 lee el contador con `nrfx_timer_capture(&sample_timer, NRF_TIMER_CC_CHANNEL1)`. Ese valor son los µs de retraso del muestreo respecto al tick, con resolución de 1 µs.
+   - Hace falta porque "T1 max" empieza a contar después de que T1 despierta, así que no ve la espera antes de despertar.
+
+### Límite de la opción A
+Si un thread cooperativo de BLE ya está corriendo cuando llega el tick, T1 (aunque sea −11) espera a que ese thread ceda la CPU, porque un cooperativo no se desaloja. A elimina la cadena de desalojos *dentro* del camino rápido, pero el retraso al despertar sigue existiendo: queda acotado por un solo tramo de un thread de BLE. Solo la Etapa B (SAADC por PPI) lo elimina por completo.
+
+### Medición (BLE conectado 60 s con `telemetry.py`)
+
+| | T1 max (por segundo) | Muestreo tarde max | Pérdidas |
+|---|---|---|---|
+| Antes: T1 = 5 | 92 ×32, 123 ×9, 153 ×1, **306–397 ×18** | 59–314 µs, peor **496 µs** | 0 |
+| A, corrida 1 | 92 ×41, 123 ×13, 153 ×6 | 50–137 µs | 0 |
+| A, corrida 2 | 92 ×33, 123 ×21, 153 ×6 | 50–127 µs | 0 |
+
+En todas: notificaciones BLE 59–60/60, conexión estable, IMU 105–106 lecturas/s con errs=0, vectores de validación iguales (0.00985 / 0.01075 / 0.03436, clases 3 / 4 / 2).
+
+Antes (T1 = 5, BLE conectado):
+```
+imu a=0.593 0.718 -0.235 g  w=2.75 0.79 1.10 dps  lecturas/s=105 errs=0 lectura max=214 us | T1 max=367 us | muestreo tarde max=70 us
+imu a=0.594 0.718 -0.236 g  w=2.81 0.49 0.73 dps  lecturas/s=105 errs=0 lectura max=184 us | T1 max=336 us | muestreo tarde max=62 us
+```
+Después (T1 = −11, BLE conectado):
+```
+imu a=0.592 0.718 -0.236 g  w=2.87 0.55 0.85 dps  lecturas/s=105 errs=0 lectura max=184 us | T1 max=92 us | muestreo tarde max=87 us
+imu a=0.593 0.719 -0.236 g  w=2.93 0.49 0.73 dps  lecturas/s=105 errs=0 lectura max=214 us | T1 max=92 us | muestreo tarde max=86 us
+```
+
+### Notas
+- Aun sin BLE, el muestreo llega ~50 µs tarde: es el tiempo de la ISR de TIMER2 + `k_sem_give` + cambio de contexto + despertar de WFI. Solo PPI lo quita.
+- Hallazgo aparte: **el advertising no se reinicia después de una desconexión.** `ble_start()` lo arranca una sola vez, y en esta versión de Zephyr un advertising conectable no se reanuda solo. Hoy hay que resetear la placa para reconectar.
+- En todas las capturas aparece `bt_l2cap: Ignoring data for unknown channel ID 0x003a`, también antes de este cambio. Es algo que manda el cliente de macOS; no se investigó.
+
 ## Pendientes
 
 | Qué | Nota |
@@ -441,4 +482,5 @@ En esta corrida hubo **perdidas=11**, justo en esa ráfaga. Probablemente las ca
 | Etapa B: SAADC disparado por PPI desde TIMER2, con DMA | Después del paso 8 |
 | Peor caso de tiempos con resolución de 1 µs | Hoy la resolución es de 30.5 µs |
 | Primer reporte de 1097 ms | Cosmético: `t0` se toma antes de que arranque el timer |
-| Picos de T1 con BLE (confirmado: MPSL Work, BT RX WQ, sysworkq, bt_tx_processor) | Opciones: T1 cooperativo o Etapa B (SAADC por PPI) |
+| Jitter residual del muestreo (50–137 µs con BLE) | Etapa B (SAADC por PPI) lo elimina |
+| Reiniciar advertising al desconectar | Hoy hay que resetear la placa para reconectar |

@@ -206,6 +206,7 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
     uint32_t filled = 0;         /* muestras acumuladas en el ring */
     struct imu_sample imu_last;  /* copia de la ultima muestra del thread del IMU */
     uint32_t t1_max_cyc = 0;     /* peor camino rapido del ultimo segundo */
+    uint32_t lat_max_us = 0;     /* peor retraso del muestreo respecto al tick */
     uint32_t imu_reads_prev = 0;
 
     uint32_t n = 0;
@@ -224,8 +225,13 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
         uint32_t c_fast = k_cycle_get_32();
         SampleFrame fr;
 
+        /* TIMER2 se reinicia a 0 en cada tick (SHORT COMPARE0_CLEAR) y cuenta
+         * a 1 MHz: su valor ahora = us de retraso del muestreo respecto al tick */
+        uint32_t lat_us = nrfx_timer_capture(&sample_timer, NRF_TIMER_CC_CHANNEL1);
+
         // Sample the three EMG channels from the ADC and store the raw values in adc_raw
         adc_sample();
+        lat_max_us = MAX(lat_max_us, lat_us);
 
         if (cap_armed && cap_idx < CAP_N)
         {
@@ -272,14 +278,15 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
 
             imu_get_stats(&st);
             LOG_INF("imu a=%.3f %.3f %.3f g  w=%.2f %.2f %.2f dps  lecturas/s=%u errs=%u "
-                    "lectura max=%u us | T1 max=%u us",
+                    "lectura max=%u us | T1 max=%u us | muestreo tarde max=%u us",
                     (double)imu_last.ax, (double)imu_last.ay, (double)imu_last.az,
                     (double)imu_last.gx, (double)imu_last.gy, (double)imu_last.gz,
                     (unsigned)(st.reads - imu_reads_prev), (unsigned)st.errors,
                     (unsigned)st.max_read_us,
-                    (unsigned)k_cyc_to_us_ceil32(t1_max_cyc));
+                    (unsigned)k_cyc_to_us_ceil32(t1_max_cyc), (unsigned)lat_max_us);
             imu_reads_prev = st.reads;
             t1_max_cyc = 0;
+            lat_max_us = 0;
             n = 0;
             t0 = now;
         }
@@ -301,7 +308,13 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
     }
 }
 
-K_THREAD_DEFINE(emg_tid, 4096, emg_imu_task, NULL, NULL, NULL, 5, 0, 0);
+/* Cooperativo y por encima de todo BLE: K_PRIO_COOP(5) = -(16-5) = -11.
+ * Los threads de BLE (MPSL Work -10, BT RX WQ -8, sysworkq y
+ * bt_tx_processor -1) son cooperativos: con T1 preemptible (5) lo
+ * desalojaban hasta ~500 us a mitad del camino rapido. Un thread
+ * cooperativo no lo desaloja NINGUN otro thread; solo cede al bloquearse
+ * en k_sem_take(&emg_sem) al terminar cada muestra. */
+K_THREAD_DEFINE(emg_tid, 4096, emg_imu_task, NULL, NULL, NULL, K_PRIO_COOP(5), 0, 0);
 
 
 static void telemetry_task(void *p1, void *p2, void *p3)
