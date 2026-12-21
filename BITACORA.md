@@ -619,6 +619,43 @@ Después de cada prueba, el atraso vuelve a 1.
 - Vectores de validación sin cambio.
 - T1 max: 62 ×48, 92 ×9, 123 ×2, 336 ×1. El pico de 336 µs es BLE desalojando a T1 (que ahora es preemptible). Ya no importa: el muestreo lo fija el hardware y el atraso fue de 2 muestras como máximo.
 
+## 2026-12-21 — Reiniciar el advertising al desconectar
+
+### Problema
+Después de desconectarse, la placa ya no aparecía en el escaneo, y había que resetearla para volver a conectar.
+
+### Causa
+`BT_LE_ADV_CONN_FAST_2` usa `BT_LE_ADV_OPT_CONN`. Según `bluetooth.h` (Zephyr 4.4), el controlador **detiene el advertising automáticamente al crearse la conexión**, y el stack no lo vuelve a arrancar. La aplicación tiene que hacerlo.
+
+### Por qué en `recycled` y no en `disconnected`
+- Cuando se llama `disconnected`, el stack todavía tiene una referencia al objeto `bt_conn`.
+- Con `CONFIG_BT_MAX_CONN=1`, no queda ningún objeto libre, y `bt_le_adv_start` conectable fallaría con `-ENOMEM`, porque reserva un objeto de conexión al arrancar.
+- `recycled` llega cuando el objeto ya volvió al pool. Es el punto que recomienda `conn.h`, y el que usan los samples oficiales (`peripheral_ans`, `peripheral_sc_only`).
+
+### Cambio (`src/ble.c`)
+- `start_adv()`: el `bt_le_adv_start` que antes estaba dentro de `ble_start()`. Ahora `ble_start()` lo llama al arrancar.
+- `on_recycled()` llama a `start_adv()`, y se registra en `BT_CONN_CB_DEFINE` como `.recycled`.
+- `ad`/`sd` se movieron arriba para que `start_adv` los vea.
+
+### Prueba en placa
+Dos sesiones de `telemetry.py` seguidas, separadas 5 s, sin resetear la placa (RTT continuo de 150 s):
+```
+ble: connectado intervalo = 15.00 ms latency=0 timeout=360 ms
+ble: notificaciones activadas
+ble: notificaciones desactivadas
+ble: desconectado, razon 0x13
+ble: Advertising successfully started as Zephyr-2896
+ble: connectado intervalo = 15.00 ms latency=0 timeout=360 ms
+ble: notificaciones activadas
+ble: notificaciones desactivadas
+ble: desconectado, razon 0x13
+ble: Advertising successfully started as Zephyr-2896
+```
+- Notificaciones: 59/60 en la primera sesión, 60/60 en la segunda.
+- 148 reportes de 1 s, todos con `perdidas=0 (adc 0, t1 0) desorden=0 descartadas=0`. Atraso T1 ≤ 3.
+- Razón 0x13 = "remote user terminated connection": desconexión normal iniciada por el PC.
+- Al desconectar, el CCC se limpia solo (sale "notificaciones desactivadas"), así que `diag_notify_on` queda en falso sin tocar nada más.
+
 ## Pendientes
 
 | Qué | Nota |
@@ -629,4 +666,3 @@ Después de cada prueba, el atraso vuelve a 1.
 | Control del motor (TB6612FNG, rampa, watchdog) | Pendiente |
 | Peor caso de tiempos con resolución de 1 µs | Hoy la resolución es de 30.5 µs |
 | Primer reporte de 1097 ms | Cosmético: `t0` se toma antes de que arranque el timer |
-| Reiniciar advertising al desconectar | Hoy hay que resetear la placa para reconectar |
