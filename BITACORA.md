@@ -535,7 +535,7 @@ TIMER2 COMPARE0 ──PPI──> SAADC SAMPLE ──EasyDMA──> adc_slots[k] 
 | Contador | Qué detecta | Cómo |
 |---|---|---|
 | `adc_missed` | Un SAMPLE llegó antes de que el driver re-armara START, así que esa muestra no existe | Hueco > 750 µs entre dos `EVT_DONE` (`k_cycle_get_32`, 30.5 µs de resolución) |
-| `adc_overrun` | T1 se atrasó más de 16 muestras y el SAADC pisa un slot no leído | En `EVT_BUF_REQ`: `adc_set - adc_consumed >= 16` |
+| `adc_overrun` (reemplazado por `adc_skipped`, ver la entrada siguiente) | T1 se atrasó más de 16 muestras y el SAADC pisa un slot no leído | En `EVT_BUF_REQ`: `adc_set - adc_consumed >= 16` |
 | `adc_disorder` | El driver devolvió un buffer distinto del esperado | En `EVT_DONE`: `p_buffer != adc_slots[adc_done % 16]` |
 
 - `perdidas` (log y BLE) = `adc_missed + adc_overrun`.
@@ -570,6 +570,55 @@ main: 2000 muestras en 1000 ms | perdidas=0 (adc 0, t1 0) desorden=0 descartadas
 main: imu a=0.592 0.719 -0.237 g  w=2.87 0.55 0.79 dps  lecturas/s=105 errs=0 lectura max=153 us | T1 max=62 us | atraso T1 max=1 muestras
 ```
 
+## 2026-12-21 — Prueba forzada de la detección de pérdidas (y el bug que encontró)
+
+### Método (temporal, ya quitado)
+- **Overrun:** en el segundo 6, T1 hace `k_busy_wait(10000)`: 10 ms = 20 ticks sin leer, más que los 16 slots.
+- **Missed:** en el segundo 9, T1 bloquea las IRQs 2 ms (`irq_lock` + `k_busy_wait(2000)`). La ISR del SAADC no puede re-armar START.
+- **Verificación independiente:** "2000 muestras en X ms" cuenta muestras *procesadas*. Cada muestra perdida suma 0.5 ms.
+
+### Primera corrida (diseño de la Etapa B tal cual)
+```
+PRUEBA overrun: T1 ocupado 10 ms (20 ticks)
+2000 muestras en 1002 ms | perdidas=7 (adc 0, t1 7) ...
+... | atraso T1 max=5 muestras        <- y se queda en 5 para siempre
+PRUEBA missed: IRQs bloqueadas 2 ms (4 ticks)
+2000 muestras en 1002 ms | perdidas=10 (adc 3, t1 7) ...
+```
+- **Missed: correcto.** El primer tick dentro del lock todavía muestrea, porque START ya estaba armado. Su END no se atiende, así que los 3 SAMPLE siguientes encuentran el SAADC detenido. 3 perdidas, y la verificación (~1.5 ms) cuadra.
+- **Overrun: tres fallas.**
+  1. `emg_sem` (contador con límite 16) se saturó: se perdieron 4 "gives" y **T1 quedó 4 muestras atrasado para siempre** (atraso 1 → 5).
+  2. El contador de la ISR (slots entregados sin leer) no es igual a las muestras perdidas.
+  3. T1 leyó slots ya pisados por muestras más nuevas, o sea datos fuera de orden dentro de la ventana.
+
+### Corrección
+- `emg_sem` vuelve a ser **binario** ("hay trabajo"). El conteo real es `adc_done - adc_consumed`.
+- T1 duerme solo si `adc_consumed == adc_done`. Si no, procesa sin esperar, así que nunca queda atrasado de forma permanente. Si la ISR da el semáforo entre la comparación y el `k_sem_take`, el take regresa enseguida: no se pierde ningún despertar.
+- Si el atraso pasa de `ADC_SAFE_BACKLOG = ADC_SLOTS - 2 = 14`, T1 **salta** las muestras más viejas y las cuenta en `adc_skipped`. Es 14 porque el SAADC tiene siempre 2 slots en su poder (el que escribe y el siguiente).
+- La ISR ya no cuenta overruns. `perdidas = adc_missed + adc_skipped`.
+
+### Segunda corrida (con la corrección)
+```
+PRUEBA overrun: T1 ocupado 10 ms (20 ticks)
+2000 muestras en 1003 ms | perdidas=7 (adc 0, t1 7) ...
+... | atraso T1 max=1 muestras        <- se recupera
+PRUEBA missed: IRQs bloqueadas 2 ms (4 ticks)
+2000 muestras en 1002 ms | perdidas=10 (adc 3, t1 7) ...
+```
+| Prueba | Contador | Esperado | Verificación |
+|---|---|---|---|
+| Overrun | t1 = 7 | atraso 21 − 14 = 7 (5 ya pisadas + 2 en manos del SAADC) | 1003 ms ≈ 7 × 0.5 ✅ |
+| Missed | adc = 3 | 4 ticks − 1 que sí alcanzó a muestrear | 1002 ms ≈ 3 × 0.5 ✅ |
+
+Después de cada prueba, el atraso vuelve a 1.
+
+### Firmware limpio (sin la prueba), BLE conectado 60 s
+- perdidas=0 (adc 0, t1 0), desorden=0, atraso ≤ 2.
+- 59/60 notificaciones BLE.
+- IMU errs=0.
+- Vectores de validación sin cambio.
+- T1 max: 62 ×48, 92 ×9, 123 ×2, 336 ×1. El pico de 336 µs es BLE desalojando a T1 (que ahora es preemptible). Ya no importa: el muestreo lo fija el hardware y el atraso fue de 2 muestras como máximo.
+
 ## Pendientes
 
 | Qué | Nota |
@@ -580,5 +629,4 @@ main: imu a=0.592 0.719 -0.237 g  w=2.87 0.55 0.79 dps  lecturas/s=105 errs=0 le
 | Control del motor (TB6612FNG, rampa, watchdog) | Pendiente |
 | Peor caso de tiempos con resolución de 1 µs | Hoy la resolución es de 30.5 µs |
 | Primer reporte de 1097 ms | Cosmético: `t0` se toma antes de que arranque el timer |
-| Forzar `adc_missed` y `adc_overrun` en una prueba | Comprobar que la detección de pérdidas funciona |
 | Reiniciar advertising al desconectar | Hoy hay que resetear la placa para reconectar |

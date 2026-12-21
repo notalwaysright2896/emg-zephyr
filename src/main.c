@@ -14,12 +14,15 @@
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
-/* Ring de slots del SAADC: el hardware llena uno por tick; T1 puede ir
- * hasta ADC_SLOTS muestras (8 ms) atrasado sin perder datos. */
+/* Ring de slots del SAADC: el hardware llena uno por tick. El SAADC tiene
+ * siempre 2 slots en su poder (el que escribe y el siguiente), asi que T1
+ * puede ir hasta ADC_SAFE_BACKLOG muestras (7 ms) atrasado sin perder datos. */
 #define ADC_SLOTS 16
+#define ADC_SAFE_BACKLOG (ADC_SLOTS - 2)
 
-/* Un "give" por muestra convertida; el limite = slots, no 1 */
-K_SEM_DEFINE(emg_sem, 0, ADC_SLOTS);
+/* Binario: "hay muestras pendientes". El conteo real son adc_done/adc_consumed;
+ * un semaforo contador se saturaria y dejaria a T1 atrasado para siempre. */
+K_SEM_DEFINE(emg_sem, 0, 1);
 K_SEM_DEFINE(win_ready, 0, 1);
 K_SEM_DEFINE(win_free, 1, 1);
 
@@ -52,7 +55,7 @@ static volatile uint32_t adc_set;       /* slots entregados al SAADC */
 static volatile uint32_t adc_done;      /* slots llenos (EVT_DONE) */
 static volatile uint32_t adc_consumed;  /* slots ya procesados por T1 */
 static volatile uint32_t adc_missed;    /* ticks sin muestra (hueco > 1.5 periodos) */
-static volatile uint32_t adc_overrun;   /* slot re-entregado antes de que T1 lo leyera */
+static volatile uint32_t adc_skipped;   /* muestras pisadas que T1 tuvo que saltar */
 static volatile uint32_t adc_disorder;  /* DONE de un buffer que no era el esperado */
 static uint32_t adc_last_cyc;           /* instante del DONE anterior */
 
@@ -75,11 +78,8 @@ static void adc_handler(nrfx_saadc_evt_t const *e)
 {
     switch (e->type) {
     case NRFX_SAADC_EVT_BUF_REQ:
-        /* El slot que se entrega ahora se escribira en 2 ticks. Si T1 todavia
-         * no lo ha leido, se va a pisar: se cuenta como perdida. */
-        if (adc_set - adc_consumed >= ADC_SLOTS) {
-            adc_overrun++;
-        }
+        /* Si T1 va muy atrasado este slot pisa datos no leidos; T1 lo
+         * detecta y los salta (adc_skipped). */
         (void)nrfx_saadc_buffer_set(adc_slots[adc_set % ADC_SLOTS], N_ADC_CH);
         adc_set++;
         break;
@@ -291,18 +291,31 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
     t0 = k_uptime_get();
 
     while (1) {
-        k_sem_take(&emg_sem, K_FOREVER);
+        /* Duerme solo si no hay nada pendiente. Si la ISR da el semaforo
+         * entre la comparacion y el take, el take regresa enseguida. */
+        if (adc_consumed == adc_done) {
+            k_sem_take(&emg_sem, K_FOREVER);
+            continue;
+        }
 
         /* ---- camino rapido: tiene que caber en 500 us ---- */
         uint32_t c_fast = k_cycle_get_32();
         SampleFrame fr;
 
+        /* Cuantas muestras convertidas esperan (incluida esta) */
+        uint32_t backlog = adc_done - adc_consumed;
+
+        backlog_max = MAX(backlog_max, backlog);
+        if (backlog > ADC_SAFE_BACKLOG) {
+            /* Las mas viejas ya fueron (o estan por ser) pisadas: se saltan */
+            uint32_t skip = backlog - ADC_SAFE_BACKLOG;
+
+            adc_consumed += skip;
+            adc_skipped += skip;
+        }
         /* La muestra ya la tomo el hardware en el instante exacto del tick;
          * aqui solo se lee el slot mas antiguo sin procesar. */
         const nrf_saadc_value_t *adc_raw = adc_slots[adc_consumed % ADC_SLOTS];
-
-        /* Cuantas muestras convertidas esperan (incluida esta) */
-        backlog_max = MAX(backlog_max, adc_done - adc_consumed);
 
         if (cap_armed && cap_idx < CAP_N)
         {
@@ -340,12 +353,12 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
 
         if (++n == 2000) {
             int64_t now = k_uptime_get();
-            perdidas = adc_missed + adc_overrun;
+            perdidas = adc_missed + adc_skipped;
 
             LOG_INF("2000 muestras en %lld ms | perdidas=%u (adc %u, t1 %u) desorden=%u "
                     "descartadas=%u",
                     now - t0,
-                    (unsigned)(perdidas), (unsigned)adc_missed, (unsigned)adc_overrun,
+                    (unsigned)(perdidas), (unsigned)adc_missed, (unsigned)adc_skipped,
                     (unsigned)adc_disorder,
                     (unsigned)discarded_windows);
             struct imu_stats st;
