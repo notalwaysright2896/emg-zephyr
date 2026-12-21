@@ -228,6 +228,40 @@ radio, que tiene la prioridad más alta del chip, y queda dentro de los 500 µs.
 
 ---
 
+## 2026-12-21 — Perfil con DWT: ¿por qué tarda tanto una lectura SPI?
+
+Pregunta: a 4 MHz, 7 bytes deberían tardar unos 14 µs en el cable. ¿Por qué `imu_read` tarda más de 200 µs?
+
+Método:
+- Contador de ciclos DWT CYCCNT (64 MHz, 15.6 ns por cuenta).
+- Marcas temporales dentro del driver de Zephyr (`spi_nrfx_spim.c`, `spi_nrfx_spim_common.c`) y en una prueba aislada antes de `ble_start()`.
+- 200 ráfagas de 7 bytes en 0x28.
+- Al terminar se revirtieron los parches del driver y se borró el perfilador. Se volvió a verificar el firmware limpio: perdidas=0, 105 lecturas/s, errs=0.
+
+Una ráfaga de 7 bytes (1 byte de comando + 6 de datos) en el estilo actual, con dos `spi_buf`, tarda **~118–137 µs**:
+
+| Tramo | µs |
+|---|---|
+| Entrada → CS bajo (lock, buffers, configure (cacheado), cs_set) | ~15 |
+| Preparar y lanzar el chunk DMA 1 (comando) | ~7 |
+| Chunk 1 en el cable + IRQ | ~9 |
+| Avanzar el contexto y lanzar el chunk DMA 2 (datos) | ~12 |
+| Chunk 2 en el cable + IRQ | 21–53 (varía, ver abajo) |
+| Fin de transferencia + cs_clear | ~8 |
+| `spi_context_complete` (k_sem_give desde la ISR) | 6–14 |
+| ISR → el thread vuelve a correr (cambio de contexto) | ~13 |
+| Salida | ~2 |
+
+Hallazgos:
+- **El cable no es el cuello de botella.** En la mejor corrida, 7 bytes a 4 MHz tardaron 21 µs (2.06 µs/byte, igual a la teoría). Todo lo demás es software fijo por transacción: ~80–100 µs.
+- **Cada `spi_buf` extra es un chunk DMA extra.** Con un solo buffer de 7 bytes la ráfaga baja a ~100 µs (−18 µs).
+- **`imu_read` hace dos ráfagas** (giro 0x18 y acelerómetro 0x28). Eso da 2 × ~120 µs ≈ 240 µs, que coincide con los 214–275 µs medidos. Los 611 µs eran por expropiación de T1, no del SPI.
+- El tramo "chunk 2 + IRQ" no es estable entre corridas: 21, 36 y 53 µs según el estado de la CPU (dormida en WFI o no) y lo que corra en paralelo (thread de log). No se aisló del todo; es latencia de interrupción y despertar, no tiempo de bus.
+
+Optimizaciones posibles (no aplicadas):
+1. Un solo buffer por ráfaga: −18 µs por ráfaga.
+2. Una sola transacción 0x18..0x2D (22 bytes): ~1 × 120 µs en vez de 2. Antes hay que revisar en la hoja de datos el efecto de leer 0x1E–0x27.
+
 ## Pendientes
 
 | Qué | Nota |
