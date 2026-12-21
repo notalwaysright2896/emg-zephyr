@@ -8,12 +8,18 @@
 #include <zephyr/drivers/clock_control.h>
 #include <zephyr/drivers/clock_control/nrf_clock_control.h>
 #include <nrfx_saadc.h>
+#include <helpers/nrfx_gppi.h>
 #include "ble.h"
 #include "imu.h"
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
-K_SEM_DEFINE(emg_sem, 0, 1);
+/* Ring de slots del SAADC: el hardware llena uno por tick; T1 puede ir
+ * hasta ADC_SLOTS muestras (8 ms) atrasado sin perder datos. */
+#define ADC_SLOTS 16
+
+/* Un "give" por muestra convertida; el limite = slots, no 1 */
+K_SEM_DEFINE(emg_sem, 0, ADC_SLOTS);
 K_SEM_DEFINE(win_ready, 0, 1);
 K_SEM_DEFINE(win_free, 1, 1);
 
@@ -37,13 +43,21 @@ static nrfx_saadc_channel_t adc_channels[N_ADC_CH] = {
     NRFX_SAADC_DEFAULT_CHANNEL_SE(NRF_SAADC_INPUT_AIN2, 2),
 };
 
-static nrf_saadc_value_t adc_raw[N_ADC_CH];
+/* EasyDMA escribe aqui: [slot][canal]. Debe vivir en RAM (static global) */
+static nrf_saadc_value_t adc_slots[ADC_SLOTS][N_ADC_CH];
+
+/* Contadores del ring (solo crecen; las restas sin signo manejan el desborde).
+ * volatile: los escribe la ISR del SAADC y los lee T1. */
+static volatile uint32_t adc_set;       /* slots entregados al SAADC */
+static volatile uint32_t adc_done;      /* slots llenos (EVT_DONE) */
+static volatile uint32_t adc_consumed;  /* slots ya procesados por T1 */
+static volatile uint32_t adc_missed;    /* ticks sin muestra (hueco > 1.5 periodos) */
+static volatile uint32_t adc_overrun;   /* slot re-entregado antes de que T1 lo leyera */
+static volatile uint32_t adc_disorder;  /* DONE de un buffer que no era el esperado */
+static uint32_t adc_last_cyc;           /* instante del DONE anterior */
 
 static uint32_t discarded_windows;
 
-/* Cuenta cada notificacion del timer, aceptada o descartada por el semaforo.
- * volatile porque la escribe el ISR y la lee el thread. */
-static volatile uint32_t timer_gives;
 
 static nrfx_timer_t sample_timer = NRFX_TIMER_INSTANCE(NRF_TIMER_INST_GET(2));
 
@@ -53,6 +67,48 @@ static float imu_flat[WINDOW_SIZE * 6];
 static float feat_emg[3][N_FEATURES_EMG];
 static float feat_imu[N_FEATURES_IMU];
 static float final_vector[RF_N_FEATURES];
+
+/* ISR del SAADC (via nrfx). Corre una vez por muestra:
+ *   END -> el driver dispara START (start_on_end) -> EVT_DONE del slot lleno
+ *   STARTED -> el driver pide el siguiente buffer -> EVT_BUF_REQ */
+static void adc_handler(nrfx_saadc_evt_t const *e)
+{
+    switch (e->type) {
+    case NRFX_SAADC_EVT_BUF_REQ:
+        /* El slot que se entrega ahora se escribira en 2 ticks. Si T1 todavia
+         * no lo ha leido, se va a pisar: se cuenta como perdida. */
+        if (adc_set - adc_consumed >= ADC_SLOTS) {
+            adc_overrun++;
+        }
+        (void)nrfx_saadc_buffer_set(adc_slots[adc_set % ADC_SLOTS], N_ADC_CH);
+        adc_set++;
+        break;
+
+    case NRFX_SAADC_EVT_DONE: {
+        uint32_t now = k_cycle_get_32();
+
+        /* Los buffers se llenan en el orden en que se entregaron */
+        if (e->data.done.p_buffer != adc_slots[adc_done % ADC_SLOTS]) {
+            adc_disorder++;
+        }
+        /* Si el SAMPLE llega antes de que el driver re-arme START, esa
+         * muestra no existe: aparece como un hueco entre DONEs. */
+        if (adc_done > 0) {
+            uint32_t us = k_cyc_to_us_floor32(now - adc_last_cyc);
+            if (us > 750) {
+                adc_missed += (us + 250) / 500 - 1;
+            }
+        }
+        adc_last_cyc = now;
+        adc_done++;
+        k_sem_give(&emg_sem);
+        break;
+    }
+
+    default:
+        break;
+    }
+}
 
 static int adc_init(void)
 {
@@ -78,27 +134,45 @@ static int adc_init(void)
         return err;
     }
 
-    err = nrfx_saadc_simple_mode_set(BIT(0) | BIT(1) | BIT(2), NRF_SAADC_RESOLUTION_12BIT, NRF_SAADC_OVERSAMPLE_DISABLED, NULL);
+    /* Modo avanzado, no bloqueante: SAMPLE lo dispara TIMER2 por PPI
+     * (internal_timer_cc = 0) y el driver re-arma START en cada END. */
+    nrfx_saadc_adv_config_t adv = NRFX_SAADC_DEFAULT_ADV_CONFIG;
+    adv.start_on_end = true;
 
+    err = nrfx_saadc_advanced_mode_set(BIT(0) | BIT(1) | BIT(2), NRF_SAADC_RESOLUTION_12BIT,
+                                       &adv, adc_handler);
     if (err != 0)
     {
-        LOG_ERR("nrfx_saadc_simple_mode_set fallo: %d", err);
+        LOG_ERR("nrfx_saadc_advanced_mode_set fallo: %d", err);
         return err;
     }
+
+    /* Antes el modo bloqueante no usaba la IRQ; ahora si */
+    IRQ_CONNECT(DT_IRQN(DT_NODELABEL(adc)), DT_IRQ(DT_NODELABEL(adc), priority),
+                nrfx_isr, nrfx_saadc_irq_handler, 0);
     return 0;
 }
 
-static int adc_sample(void)
+/* Entrega los dos primeros slots (doble buffer) y ejecuta START.
+ * No muestrea nada: espera el primer SAMPLE de TIMER2. */
+static int adc_start(void)
 {
-    int err = nrfx_saadc_buffer_set(adc_raw, N_ADC_CH);
+    int err = nrfx_saadc_buffer_set(adc_slots[0], N_ADC_CH);
 
-    if (err != 0)
-    {
+    if (err == 0) {
+        err = nrfx_saadc_buffer_set(adc_slots[1], N_ADC_CH);
+    }
+    if (err != 0) {
         LOG_ERR("nrfx_saadc_buffer_set fallo: %d", err);
         return err;
     }
+    adc_set = 2;
 
-    return nrfx_saadc_mode_trigger();
+    err = nrfx_saadc_mode_trigger();
+    if (err != 0) {
+        LOG_ERR("nrfx_saadc_mode_trigger fallo: %d", err);
+    }
+    return err;
 }
 
 
@@ -201,12 +275,11 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
 {
     ARG_UNUSED(p1); ARG_UNUSED(p2); ARG_UNUSED(p3);
 
-    uint32_t taken = 0;          /* despertares del thread */
     uint32_t since_dispatch = 0; /* muestras desde el ultimo despacho */
     uint32_t filled = 0;         /* muestras acumuladas en el ring */
     struct imu_sample imu_last;  /* copia de la ultima muestra del thread del IMU */
     uint32_t t1_max_cyc = 0;     /* peor camino rapido del ultimo segundo */
-    uint32_t lat_max_us = 0;     /* peor retraso del muestreo respecto al tick */
+    uint32_t backlog_max = 0;    /* peor atraso de T1, en muestras */
     uint32_t imu_reads_prev = 0;
 
     uint32_t n = 0;
@@ -219,19 +292,17 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
 
     while (1) {
         k_sem_take(&emg_sem, K_FOREVER);
-        taken++;
 
         /* ---- camino rapido: tiene que caber en 500 us ---- */
         uint32_t c_fast = k_cycle_get_32();
         SampleFrame fr;
 
-        /* TIMER2 se reinicia a 0 en cada tick (SHORT COMPARE0_CLEAR) y cuenta
-         * a 1 MHz: su valor ahora = us de retraso del muestreo respecto al tick */
-        uint32_t lat_us = nrfx_timer_capture(&sample_timer, NRF_TIMER_CC_CHANNEL1);
+        /* La muestra ya la tomo el hardware en el instante exacto del tick;
+         * aqui solo se lee el slot mas antiguo sin procesar. */
+        const nrf_saadc_value_t *adc_raw = adc_slots[adc_consumed % ADC_SLOTS];
 
-        // Sample the three EMG channels from the ADC and store the raw values in adc_raw
-        adc_sample();
-        lat_max_us = MAX(lat_max_us, lat_us);
+        /* Cuantas muestras convertidas esperan (incluida esta) */
+        backlog_max = MAX(backlog_max, adc_done - adc_consumed);
 
         if (cap_armed && cap_idx < CAP_N)
         {
@@ -259,6 +330,7 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
         fr.gx = imu_last.gx;  fr.gy = imu_last.gy;  fr.gz = imu_last.gz;
 
         push_emg_imu_data_into_buffer(&fr);
+        adc_consumed++;   /* el slot queda libre para el SAADC */
         t1_max_cyc = MAX(t1_max_cyc, k_cycle_get_32() - c_fast);
         /* -------------------------------------------------- */
 
@@ -268,25 +340,27 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
 
         if (++n == 2000) {
             int64_t now = k_uptime_get();
-            perdidas = timer_gives - taken;
+            perdidas = adc_missed + adc_overrun;
 
-             LOG_INF("2000 muestras en %lld ms | perdidas=%u descartadas=%u",
+            LOG_INF("2000 muestras en %lld ms | perdidas=%u (adc %u, t1 %u) desorden=%u "
+                    "descartadas=%u",
                     now - t0,
-                    (unsigned)(perdidas),
+                    (unsigned)(perdidas), (unsigned)adc_missed, (unsigned)adc_overrun,
+                    (unsigned)adc_disorder,
                     (unsigned)discarded_windows);
             struct imu_stats st;
 
             imu_get_stats(&st);
             LOG_INF("imu a=%.3f %.3f %.3f g  w=%.2f %.2f %.2f dps  lecturas/s=%u errs=%u "
-                    "lectura max=%u us | T1 max=%u us | muestreo tarde max=%u us",
+                    "lectura max=%u us | T1 max=%u us | atraso T1 max=%u muestras",
                     (double)imu_last.ax, (double)imu_last.ay, (double)imu_last.az,
                     (double)imu_last.gx, (double)imu_last.gy, (double)imu_last.gz,
                     (unsigned)(st.reads - imu_reads_prev), (unsigned)st.errors,
                     (unsigned)st.max_read_us,
-                    (unsigned)k_cyc_to_us_ceil32(t1_max_cyc), (unsigned)lat_max_us);
+                    (unsigned)k_cyc_to_us_ceil32(t1_max_cyc), (unsigned)backlog_max);
             imu_reads_prev = st.reads;
             t1_max_cyc = 0;
-            lat_max_us = 0;
+            backlog_max = 0;
             n = 0;
             t0 = now;
         }
@@ -308,13 +382,11 @@ static void emg_imu_task(void *p1, void *p2, void *p3)
     }
 }
 
-/* Cooperativo y por encima de todo BLE: K_PRIO_COOP(5) = -(16-5) = -11.
- * Los threads de BLE (MPSL Work -10, BT RX WQ -8, sysworkq y
- * bt_tx_processor -1) son cooperativos: con T1 preemptible (5) lo
- * desalojaban hasta ~500 us a mitad del camino rapido. Un thread
- * cooperativo no lo desaloja NINGUN otro thread; solo cede al bloquearse
- * en k_sem_take(&emg_sem) al terminar cada muestra. */
-K_THREAD_DEFINE(emg_tid, 4096, emg_imu_task, NULL, NULL, NULL, K_PRIO_COOP(5), 0, 0);
+/* Preemptible (5). Con el SAADC disparado por PPI el instante de muestreo
+ * lo fija el hardware; si BLE (threads cooperativos) retrasa a T1, las
+ * muestras esperan en el ring (hasta ADC_SLOTS = 8 ms). Ya no hace falta
+ * que T1 sea cooperativo (ver BITACORA: opcion A -> Etapa B). */
+K_THREAD_DEFINE(emg_tid, 4096, emg_imu_task, NULL, NULL, NULL, 5, 0, 0);
 
 
 static void telemetry_task(void *p1, void *p2, void *p3)
@@ -344,14 +416,6 @@ static void telemetry_task(void *p1, void *p2, void *p3)
 }
 K_THREAD_DEFINE(tele_tid, 4096, telemetry_task, NULL, NULL, NULL, 8, 0, 0);
 
-static void sample_timer_handler(nrf_timer_event_t event_type, void *p_context)
-{
-    ARG_UNUSED(event_type);
-    ARG_UNUSED(p_context);
-
-    timer_gives++;
-    k_sem_give(&emg_sem);
-}
 
 
 
@@ -364,13 +428,13 @@ static void classifier_task(void *p1, void *p2, void *p3)
         k_sem_take(&win_ready, K_FOREVER);
 
         k_thread_runtime_stats_get(k_current_get(), &s0);
-        uint32_t g0 = timer_gives;
+        uint32_t g0 = adc_done;
         uint32_t c0 = k_cycle_get_32();
 
         int cls = process_window(window_out);
 
         uint32_t dt = k_cycle_get_32() - c0;
-        uint32_t preempts = timer_gives - g0;
+        uint32_t preempts = adc_done - g0;
         k_thread_runtime_stats_get(k_current_get(), &s1);
 
         uint32_t cpu = (uint32_t)(s1.execution_cycles - s0.execution_cycles);
@@ -401,24 +465,30 @@ static int sample_timer_init(void)
 
     cfg.bit_width = NRF_TIMER_BIT_WIDTH_32;
 
-    err = nrfx_timer_init(&sample_timer, &cfg, sample_timer_handler);
+    /* Sin handler ni interrupcion: TIMER2 ya no despierta a la CPU */
+    err = nrfx_timer_init(&sample_timer, &cfg, NULL);
     if (err != 0) {
         LOG_ERR("nrfx_timer_init fallo: %d", err);
         return err;
     }
 
-    IRQ_CONNECT(DT_IRQN(DT_NODELABEL(timer2)),
-                DT_IRQ(DT_NODELABEL(timer2), priority),
-                nrfx_timer_irq_handler, &sample_timer, 0);
-
-    /* nrfx lo habilita en el init; redundante pero inofensivo */
-    irq_enable(DT_IRQN(DT_NODELABEL(timer2)));
-
     nrfx_timer_extended_compare(&sample_timer,
                                 NRF_TIMER_CC_CHANNEL0,
                                 500,
                                 NRF_TIMER_SHORT_COMPARE0_CLEAR_MASK,
-                                true);
+                                false);
+
+    /* PPI: evento COMPARE0 de TIMER2 -> tarea SAMPLE del SAADC, en hardware */
+    nrfx_gppi_handle_t ppi;
+    uint32_t eep = nrfx_timer_compare_event_address_get(&sample_timer, NRF_TIMER_CC_CHANNEL0);
+    uint32_t tep = nrf_saadc_task_address_get(NRF_SAADC, NRF_SAADC_TASK_SAMPLE);
+
+    err = nrfx_gppi_conn_alloc(eep, tep, &ppi);
+    if (err < 0) {
+        LOG_ERR("nrfx_gppi_conn_alloc fallo: %d", err);
+        return err;
+    }
+    nrfx_gppi_conn_enable(ppi);
 
     nrfx_timer_enable(&sample_timer);
     return 0;
@@ -475,6 +545,11 @@ int main(void)
      * vector. Se limpian aqui: T1 no corre hasta que arranque el timer. */
     dsp_reset_filters();
     acq_reset_buffer();
+
+    if (adc_start() != 0) {
+        LOG_ERR("adc_start fallo, abortando");
+        return -1;
+    }
 
     if (sample_timer_init() != 0) {
         LOG_ERR("timer init fallo, abortando");

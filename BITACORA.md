@@ -508,6 +508,68 @@ Lo anómalo era el diseño anterior: la tarea de 500 µs estaba por debajo de ta
   - con buffers de N muestras, procesar unos ms tarde no importa y T1 podría volver a ser un thread normal.
 - Es el mismo principio que usa Nordic con la radio: lo crítico en hardware e ISRs, el resto en threads.
 
+## 2026-12-21 — Etapa B: el SAADC lo dispara TIMER2 por PPI
+
+### Antes
+1. La ISR de TIMER2 (cada 500 µs) daba `emg_sem`.
+2. T1 despertaba y llamaba `nrfx_saadc_mode_trigger()` en modo simple bloqueante. Esa llamada arrancaba la conversión y esperaba ahí.
+
+El instante de muestreo dependía de cuándo corría T1. Con BLE eso significaba 50–137 µs de retraso (con A) o hasta 496 µs (sin A).
+
+### Ahora
+```
+TIMER2 COMPARE0 ──PPI──> SAADC SAMPLE ──EasyDMA──> adc_slots[k] ──END──> ISR SAADC ──k_sem_give──> T1
+```
+- **PPI** (`nrfx_gppi_conn_alloc` + `nrfx_gppi_conn_enable`) conecta el evento COMPARE0 de TIMER2 con la tarea SAMPLE del SAADC. Es hardware puro, sin CPU, así que el instante de muestreo queda fijo al tick.
+- **TIMER2** ya no tiene handler ni interrupción (`nrfx_timer_init(..., NULL)`, `extended_compare(..., false)`).
+- **SAADC en modo avanzado, no bloqueante** (`nrfx_saadc_advanced_mode_set` con `start_on_end = true`), 3 canales en modo scan, 12 bits. En cada END, el driver dispara START desde su ISR. Cuando llega STARTED, pide el siguiente buffer (`EVT_BUF_REQ`).
+- **Ring de 16 slots** (`adc_slots[16][3]`), uno por muestra:
+  - En cada `EVT_BUF_REQ` se entrega el slot `adc_set % 16`.
+  - En cada `EVT_DONE` se da `emg_sem`, cuyo límite ahora es 16, no 1.
+  - T1 lee el slot `adc_consumed % 16` y suma `adc_consumed` al terminar.
+  - T1 puede ir hasta 16 muestras (8 ms) atrasado sin perder nada.
+- **Se conectó la IRQ del SAADC** (`IRQ_CONNECT(..., nrfx_isr, nrfx_saadc_irq_handler, 0)`). El modo bloqueante no la usaba.
+- **T1 vuelve a ser preemptible (5).** Ya no hace falta que sea cooperativo: un retraso de T1 solo hace que las muestras esperen en el ring.
+
+### Detección de pérdidas (nueva)
+| Contador | Qué detecta | Cómo |
+|---|---|---|
+| `adc_missed` | Un SAMPLE llegó antes de que el driver re-armara START, así que esa muestra no existe | Hueco > 750 µs entre dos `EVT_DONE` (`k_cycle_get_32`, 30.5 µs de resolución) |
+| `adc_overrun` | T1 se atrasó más de 16 muestras y el SAADC pisa un slot no leído | En `EVT_BUF_REQ`: `adc_set - adc_consumed >= 16` |
+| `adc_disorder` | El driver devolvió un buffer distinto del esperado | En `EVT_DONE`: `p_buffer != adc_slots[adc_done % 16]` |
+
+- `perdidas` (log y BLE) = `adc_missed + adc_overrun`.
+- "muestreo tarde" se reemplazó por "atraso T1 max", en muestras pendientes.
+- Los caminos de `adc_missed` y `adc_overrun` **no se han forzado todavía** en una prueba. Hoy solo se sabe que dan 0.
+
+### Errata revisadas (nRF52840 Rev3, sección SAADC)
+- 6 anomalías de SAADC: 212, 237, 241, 252, 266, 276. Ninguna afecta este uso:
+  - 212 y 74 ya las maneja nrfx.
+  - 237 y 252 solo aplican si se calibra mientras se muestrea.
+  - 241 solo aplica con burst.
+  - 276 es consumo de corriente al apagar el SAADC, y no se apaga.
+  - 266 aplica con VDD como referencia a ≤ 2.1 V y ganancia 1 o 1/2. Usamos GAIN1_4.
+
+### Medición
+| | T1 max | Atraso de T1 | Pérdidas / desorden |
+|---|---|---|---|
+| Sin BLE (20 s) | 62–92 µs | 1 muestra | 0 / 0 |
+| BLE 60 s, corrida 1 | 62 ×55, 92 ×5 | 1, una vez 2 (1 ms) | 0 / 0 |
+| BLE 60 s, corrida 2 | 62 ×48, 92 ×11, 123 ×1 | 1 | 0 / 0 |
+
+- 2000 muestras/s exactas.
+- Notificaciones BLE 60/60.
+- IMU 105–106 lecturas/s con errs=0.
+- Vectores de validación sin cambio.
+- Captura cruda del ADC igual a la del firmware anterior: medias 98 / 154 / 3–4 y desviación ~5.5 / 5.3 / 2.8.
+- T1 max bajó de 92–153 µs a 62–92 µs: ya no espera la conversión dentro del camino rápido.
+
+Log (BLE conectado):
+```
+main: 2000 muestras en 1000 ms | perdidas=0 (adc 0, t1 0) desorden=0 descartadas=0
+main: imu a=0.592 0.719 -0.237 g  w=2.87 0.55 0.79 dps  lecturas/s=105 errs=0 lectura max=153 us | T1 max=62 us | atraso T1 max=1 muestras
+```
+
 ## Pendientes
 
 | Qué | Nota |
@@ -516,8 +578,7 @@ Lo anómalo era el diseño anterior: la tarea de 500 µs estaba por debajo de ta
 | Verificar la escala del ADC con un divisor | Debe dar ~2048 |
 | Paso 8: prueba completa con electrodos contra el Arduino | Los datos se grabaron con red de 60 Hz; el notch está en 50 Hz |
 | Control del motor (TB6612FNG, rampa, watchdog) | Pendiente |
-| Etapa B: SAADC disparado por PPI desde TIMER2, con DMA | Después del paso 8 |
 | Peor caso de tiempos con resolución de 1 µs | Hoy la resolución es de 30.5 µs |
 | Primer reporte de 1097 ms | Cosmético: `t0` se toma antes de que arranque el timer |
-| Jitter residual del muestreo (50–137 µs con BLE) | Etapa B (SAADC por PPI) lo elimina |
+| Forzar `adc_missed` y `adc_overrun` en una prueba | Comprobar que la detección de pérdidas funciona |
 | Reiniciar advertising al desconectar | Hoy hay que resetear la placa para reconectar |
