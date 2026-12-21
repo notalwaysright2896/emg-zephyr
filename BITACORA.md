@@ -262,6 +262,35 @@ Optimizaciones posibles (no aplicadas):
 1. Un solo buffer por ráfaga: −18 µs por ráfaga.
 2. Una sola transacción 0x18..0x2D (22 bytes): ~1 × 120 µs en vez de 2. Antes hay que revisar en la hoja de datos el efecto de leer 0x1E–0x27.
 
+## 2026-12-21 — Investigación de la opción B: una sola transacción para giro + acelerómetro
+
+Idea: leer 0x18..0x2D (22 bytes) en una transacción, en vez de dos ráfagas.
+
+Registros intermedios (según `lsm9ds1_reg.h` de ST en `modules/hal/st`):
+
+| Rango | Contenido |
+|---|---|
+| 0x1E–0x24 | CTRL_REG4, CTRL_REG5_XL, CTRL_REG6_XL, CTRL_REG7_XL, CTRL_REG8, CTRL_REG9, CTRL_REG10 |
+| 0x25 | sin definir |
+| 0x26 | INT_GEN_SRC_XL (se limpia al leerlo si hay interrupciones latcheadas; no las usamos) |
+| 0x27 | STATUS_REG |
+
+Lo que mostró el hardware (prueba temporal; el código se revirtió después):
+- **El chip no recorre la memoria en orden.** Con auto-incremento, después de 0x1D (último byte del giro) salta a **0x28** (acelerómetro), y después de 0x2D vuelve a 0x18. Los registros de configuración nunca aparecen en la ráfaga. Volcado de bytes: `giro(6) acc(6) giro(6) acc(4)`.
+- Por eso, **12 bytes desde 0x18 = giro + acelerómetro** en una sola transacción, sin efectos secundarios. La configuración 0x1E..0x24 quedó igual antes y después de la prueba.
+
+Medición: 1000 pares de lecturas, en reposo, antes de arrancar el thread del IMU.
+
+| Método | Media | Máx |
+|---|---|---|
+| A: actual (2 ráfagas × 2 `spi_buf`) | 187 µs | 192 µs |
+| B: 1 ráfaga de 12 bytes, 1 `spi_buf` | **96 µs** | **98 µs** |
+
+- errs=0.
+- 962 de 1000 lecturas B fueron idénticas byte a byte a la lectura A justo anterior. Las 38 distintas difieren como mucho 33 LSB: entre A y B llegó una muestra nueva (ODR 119 Hz). Es ruido entre muestras consecutivas, no corrupción.
+- Pendiente: aplicarla en `imu_read`.
+- El salto 0x1D → 0x28 se observó en el hardware; todavía no se ha ubicado en la hoja de datos.
+
 ## Pendientes
 
 | Qué | Nota |
