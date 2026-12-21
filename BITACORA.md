@@ -288,8 +288,98 @@ Medición: 1000 pares de lecturas, en reposo, antes de arrancar el thread del IM
 
 - errs=0.
 - 962 de 1000 lecturas B fueron idénticas byte a byte a la lectura A justo anterior. Las 38 distintas difieren como mucho 33 LSB: entre A y B llegó una muestra nueva (ODR 119 Hz). Es ruido entre muestras consecutivas, no corrupción.
-- Pendiente: aplicarla en `imu_read`.
-- El salto 0x1D → 0x28 se observó en el hardware; todavía no se ha ubicado en la hoja de datos.
+- Aplicada en la entrada siguiente.
+- El salto 0x1D → 0x28 se confirmó después en la hoja de datos, sección 3.3 (ver la entrada siguiente).
+
+## 2026-12-21 — `imu_read` en una sola transacción de 12 bytes
+
+### Qué cambió
+- `read_burst()` (dos `spi_buf`) se reemplazó por `read_out_block()`: un buffer de 13 bytes (1 de comando + 12 de datos) y una sola transacción desde 0x18.
+- `imu_read()` toma `g = blk[0..5]` y `a = blk[6..11]`.
+- Se quitó `REG_OUT_X_L_XL`: ya no se direcciona el acelerómetro por separado.
+
+### Por qué funciona: el recorrido del puntero
+Hoja de datos ST LSM9DS1 (DocID025715 Rev 3), sección 3.3 "Accelerometer and gyroscope multiple reads (burst)", p. 21:
+
+> "When both accelerometer and gyroscope sensors are activated at the same ODR, starting from OUT_X_G (18h - 19h) multiple reads can be performed. Once OUT_Z_XL (2Ch - 2Dh) is read, the system automatically restarts from OUT_X_G (18h - 19h)."
+
+Es un auto-incremento con un recorrido fijo en el hardware, no un "+1" ciego por la memoria:
+
+```
+0x18 → 0x19 → 0x1A → 0x1B → 0x1C → 0x1D   giro X, Y, Z
+  → 0x28 → 0x29 → 0x2A → 0x2B → 0x2C → 0x2D   acelerómetro X, Y, Z
+  → 0x18 → ...                               (vuelve a empezar)
+```
+
+| Configuración | Recorrido |
+|---|---|
+| Giro y acelerómetro al mismo ODR (nuestro caso: ambos 119 Hz) | 0x18…0x1D → 0x28…0x2D → 0x18 |
+| Solo el acelerómetro (giro apagado) | 0x28…0x2D → 0x28 |
+| IF_ADD_INC = 0 | El puntero no se mueve |
+
+**Dependencia:** la lectura es válida solo si `imu_init` deja CTRL_REG8 = 0x44 (IF_ADD_INC = 1) y giro y acelerómetro al mismo ODR. Está comentado en el código.
+
+### El sensor no "sabe" cuántos bytes pedimos
+En SPI el maestro (el nRF) genera el reloj y el sensor solo responde mientras haya reloj y CS esté bajo:
+- 8 pulsos de reloj = 8 bits = **1 byte = 1 registro**. El puntero avanza un registro por byte.
+- Giro = 3 ejes × 2 bytes (`int16_t` partido en bajo y alto) = 6 bytes = 48 pulsos. El salto a 0x28 cae justo al terminar el sexto byte, sin bits sueltos.
+- La transacción completa son 104 pulsos = 13 bytes:
+
+| Pulsos | Byte | Contenido |
+|---|---|---|
+| 1–8 | comando | `0x98` = lectura (`0x80`) + dirección `0x18`. Lo que llega por MISO aquí se descarta (`rx[0]`) |
+| 9–56 | datos 1–6 | 0x18..0x1D (giro). Después salta a 0x28 |
+| 57–104 | datos 7–12 | 0x28..0x2D (acelerómetro). El nRF sube CS: fin |
+
+- Pedir 12 bytes da exactamente una vuelta del ciclo. Si se pidieran más, el sensor volvería a 0x18 (con 22 se vio `giro, acel, giro, 4 bytes de acel`).
+
+### ¿Leíamos registros de más antes?
+No. Antes eran 2 transacciones × 6 bytes = 12 bytes útiles y 0 inútiles. El costo extra era pagar dos veces el overhead fijo del driver (~95 µs por transacción, ver el perfil DWT). La idea de 22 bytes (0x18..0x2D lineal) suponía una memoria recorrida en orden. Esa suposición era falsa, y además habría leído 0x25, que no está definido en el mapa de registros.
+
+### Verificación en placa
+- Prueba aislada con DWT (entrada anterior): 187 → **96 µs** por lectura, datos idénticos.
+- En el firmware, `lectura max` se mide con `k_cycle_get_32` (30.5 µs de resolución) dentro del thread del IMU. Incluye las veces que T1 lo interrumpe, por eso es mayor que los 96 µs de DWT.
+
+Antes (dos ráfagas, BLE conectado, `thrble.txt`):
+```
+[00:00:55.097,259] <inf> main: imu a=0.635 0.689 -0.201 g  w=3.17 0.73 0.85 dps  lecturas/s=105 errs=0 lectura max=367 us | T1 max=92 us
+[00:00:56.097,229] <inf> main: imu a=0.635 0.690 -0.201 g  w=2.99 0.67 0.85 dps  lecturas/s=105 errs=0 lectura max=275 us | T1 max=123 us
+[00:00:57.097,229] <inf> main: imu a=0.635 0.689 -0.201 g  w=2.87 0.79 0.92 dps  lecturas/s=105 errs=0 lectura max=306 us | T1 max=123 us
+[00:00:58.097,229] <inf> main: imu a=0.636 0.690 -0.199 g  w=3.05 0.43 0.61 dps  lecturas/s=105 errs=0 lectura max=458 us | T1 max=123 us
+```
+Después (12 bytes, BLE conectado):
+```
+[00:01:42.096,801] <inf> main: imu a=0.595 0.719 -0.231 g  w=2.62 0.67 1.04 dps  lecturas/s=105 errs=0 lectura max=184 us | T1 max=92 us
+[00:01:43.096,801] <inf> main: imu a=0.595 0.718 -0.232 g  w=2.87 0.49 0.85 dps  lecturas/s=105 errs=0 lectura max=184 us | T1 max=92 us
+[00:01:44.096,771] <inf> main: imu a=0.594 0.718 -0.232 g  w=2.75 0.73 0.67 dps  lecturas/s=105 errs=0 lectura max=306 us | T1 max=123 us
+[00:01:45.096,771] <inf> main: imu a=0.595 0.717 -0.231 g  w=2.75 0.55 0.85 dps  lecturas/s=105 errs=0 lectura max=184 us | T1 max=153 us
+```
+
+Distribución de `lectura max` por segundo (número de segundos con ese valor):
+
+| Captura | 184 | 214 | 245 | 275 | 306 | 336–367 | ≥397 | Peor |
+|---|---|---|---|---|---|---|---|---|
+| Antes, BLE 60 s | – | – | – | 10 | 16 | 15 | 19 | 611 µs |
+| Después, BLE 60 s (corrida 1) | 33 | 14 | 5 | 2 | – | – | 6 | 824 µs |
+| Después, BLE 60 s (corrida 2) | 30 | 15 | 7 | 1 | 2 | – | 5 | 458 µs |
+| Después, sin BLE 64 s | 38 | 22 | 1 | – | – | – | 3 | 428 µs |
+
+- El valor típico bajó de 275–306 µs a **184 µs**.
+- Todas las capturas: perdidas=0, descartadas=0, errs=0, 105–106 lecturas/s, telemetría BLE sin errores (proc ≈ 11.6 ms).
+
+### Observación abierta: picos de T1 con BLE
+`T1 max` por segundo:
+
+| Captura | Resultado |
+|---|---|
+| Antes, con BLE | 92 µs ×52, 123 ×21, 153 ×10, **306 ×1** |
+| Después, BLE corrida 1 | 92 ×73, 123 ×6, **336 ×1, 367 ×3, 489 ×1, 611 ×1** |
+| Después, BLE corrida 2 | 92 ×48, 123 ×26, 153 ×8, **367 ×2** |
+| Después, sin BLE | 92 ×33, 123 ×30, 153 ×1. Sin picos |
+
+- Los picos solo aparecen con BLE activo, y su tamaño y cantidad varían entre corridas.
+- T1 (prioridad 5) solo puede ser interrumpido por ISRs, no por el thread del IMU (prioridad 6). Por eso no se atribuyen a este cambio.
+- Ninguno causó pérdidas: el periodo es de 500 µs y la muestra la toma el TIMER2, no el thread. Pendiente: medirlos con DWT para ver qué ISR los causa.
 
 ## Pendientes
 
@@ -302,3 +392,4 @@ Medición: 1000 pares de lecturas, en reposo, antes de arrancar el thread del IM
 | Etapa B: SAADC disparado por PPI desde TIMER2, con DMA | Después del paso 8 |
 | Peor caso de tiempos con resolución de 1 µs | Hoy la resolución es de 30.5 µs |
 | Primer reporte de 1097 ms | Cosmético: `t0` se toma antes de que arranque el timer |
+| Picos de T1 (336–611 µs) solo con BLE activo | Medir con DWT qué ISR los causa; hoy no causan pérdidas |

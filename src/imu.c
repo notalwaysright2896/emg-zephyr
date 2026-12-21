@@ -1,6 +1,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/drivers/spi.h>
+#include <string.h>
 
 #include "imu.h"
 
@@ -11,7 +12,7 @@ LOG_MODULE_REGISTER(imu, LOG_LEVEL_INF);
 #define REG_OUT_X_L_G     0x18   /* 6 bytes: gx, gy, gz */
 #define REG_CTRL_REG6_XL  0x20
 #define REG_CTRL_REG8     0x22
-#define REG_OUT_X_L_XL    0x28   /* 6 bytes: ax, ay, az */
+/* 0x28..0x2D (ax, ay, az) no se direcciona: llega en la misma rafaga, ver read_out_block */
 #define REG_WHO_AM_I      0x0F
 
 #define WHO_AM_I_VALUE    0x68
@@ -86,24 +87,31 @@ static int write_verify(uint8_t reg, uint8_t val, const char *name)
     return 0;
 }
 
-/* Lectura en rafaga: un byte de direccion y len bytes de datos.
- * Con IF_ADD_INC (CTRL_REG8) el sensor avanza la direccion solo. */
-static int read_burst(uint8_t reg, uint8_t *buf, size_t len)
+/* Bloque de salida: 12 bytes = giro (6) + acelerometro (6) en UNA transaccion.
+ * Datasheet LSM9DS1 sec. 3.3: con giro y acel activos al MISMO ODR y
+ * IF_ADD_INC=1, el puntero interno recorre 0x18..0x1D -> 0x28..0x2D -> 0x18.
+ * Depende de imu_init (CTRL_REG8, CTRL_REG1_G y CTRL_REG6_XL ambos a 119 Hz):
+ * si se apaga el giro o los ODR difieren, esta lectura deja de ser valida. */
+#define OUT_BLOCK_LEN 12
+
+static int read_out_block(uint8_t out[OUT_BLOCK_LEN])
 {
-    uint8_t cmd = reg | SPI_READ_BIT;
+    uint8_t tx[1 + OUT_BLOCK_LEN] = { REG_OUT_X_L_G | SPI_READ_BIT };  /* resto 0: relleno */
+    uint8_t rx[1 + OUT_BLOCK_LEN];
 
-    struct spi_buf tx_bufs[] = {
-        { .buf = &cmd, .len = 1 },
-        { .buf = NULL, .len = len },    /* NULL: el driver manda relleno */
-    };
-    struct spi_buf rx_bufs[] = {
-        { .buf = NULL, .len = 1 },      /* byte de la direccion: se ignora */
-        { .buf = buf,  .len = len },
-    };
-    struct spi_buf_set tx_set = { .buffers = tx_bufs, .count = 2 };
-    struct spi_buf_set rx_set = { .buffers = rx_bufs, .count = 2 };
+    /* Un solo spi_buf por sentido: un solo chunk DMA (cada buffer extra cuesta ~18 us) */
+    struct spi_buf     tx_buf = { .buf = tx, .len = sizeof(tx) };
+    struct spi_buf     rx_buf = { .buf = rx, .len = sizeof(rx) };
+    struct spi_buf_set tx_set = { .buffers = &tx_buf, .count = 1 };
+    struct spi_buf_set rx_set = { .buffers = &rx_buf, .count = 1 };
 
-    return spi_transceive_dt(&imu_spi, &tx_set, &rx_set);
+    int err = spi_transceive_dt(&imu_spi, &tx_set, &rx_set);
+    if (err) {
+        return err;
+    }
+
+    memcpy(out, &rx[1], OUT_BLOCK_LEN);   /* rx[0] llega durante el comando: se descarta */
+    return 0;
 }
 
 /* Dos bytes little-endian -> int16 con signo */
@@ -146,18 +154,14 @@ int imu_init(void)
 
 int imu_read(struct imu_sample *out)
 {
-    uint8_t g[6], a[6];
-    int err;
+    uint8_t blk[OUT_BLOCK_LEN];
+    int err = read_out_block(blk);
 
-    /* Giro y acel no son contiguos (0x18..0x1D y 0x28..0x2D): dos rafagas */
-    err = read_burst(REG_OUT_X_L_G, g, sizeof(g));
     if (err) {
         return err;
     }
-    err = read_burst(REG_OUT_X_L_XL, a, sizeof(a));
-    if (err) {
-        return err;
-    }
+    const uint8_t *g = &blk[0];   /* 0x18..0x1D */
+    const uint8_t *a = &blk[6];   /* 0x28..0x2D */
 
     out->ax = le16(&a[0]) * ACC_G_PER_LSB;
     out->ay = le16(&a[2]) * ACC_G_PER_LSB;
