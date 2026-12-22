@@ -661,7 +661,7 @@ ble: Advertising successfully started as Zephyr-2896
 | Qué | Nota |
 |---|---|
 | Decidir qué hacer con el desbordamiento del giro | Primero medir qué porcentaje de ventanas activas lo tiene, por gesto |
-| Verificar la escala del ADC con un divisor | Debe dar ~2048 |
+| Verificar la escala del ADC con un divisor | **Pospuesto (2026-12-22)**, decisión de Antonio: AIN0–AIN2 siguen siendo EMG. Hacerlo cuando se conecten otros sensores. Debe dar ~2048 a VDD/2. Revisar entonces: hoy gain 1/4 + ref VDD/4 = escala completa en VDD (ratiométrico, sirve si el sensor se alimenta del mismo VDD), y no se llama a `nrfx_saadc_offset_calibrate` |
 | Paso 8: prueba completa con electrodos contra el Arduino | Los datos se grabaron con red de 60 Hz; el notch está en 50 Hz |
 | Control del motor (TB6612FNG, rampa, watchdog) | Pendiente |
 | Peor caso de tiempos con resolución de 1 µs | Hoy la resolución es de 30.5 µs |
